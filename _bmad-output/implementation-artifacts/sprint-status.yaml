@@ -1,0 +1,83 @@
+# Readiness: CONCERNS. Tracker generation approved with these decisions open.
+# Before project setup: confirm the implementation stack and ReqAI boundary.
+# Before validating intake and review: confirm supported publisher URLs,
+# document limits, and which unresolved evidence blocks a scope.
+# Before accepting Story 5.3: decide whether report export also needs Product approval.
+# Release priority: Epics 1–5 are P0. Epic 6 is gated P1.
+
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created, ready for development
+#   - in-progress: Developer actively working on implementation
+#   - review: Implementation complete, ready for review
+#   - done: Story completed
+
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+
+# Action Item Status:
+#   - open: Committed during a retrospective, not yet addressed
+#   - in-progress: Actively being worked on
+#   - done: Completed
+
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when its first story starts (via build's sprint sync)
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates the next story after the previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+# - Retrospective appends its action items to action_items; the status view surfaces open ones
+generated: 11-29-2026 19:43
+last_updated: 11-29-2026 19:43
+project: RBI Circular Impact Analyzer
+project_key: NOKEY
+tracking_system: file-system
+story_location: _bmad-output/implementation-artifacts
+development_status:
+  epic-1: backlog
+  1-1-register-an-official-circular: backlog
+  1-2-upload-and-version-a-supplied-pdf: backlog
+  1-3-inspect-extracted-text-and-source-issues: backlog
+  epic-1-retrospective: optional
+
+  epic-2: backlog
+  2-1-draft-atomic-obligations-with-citations: backlog
+  2-2-edit-and-disposition-extracted-clauses: backlog
+  2-3-resolve-document-relationships-and-dates: backlog
+  epic-2-retrospective: optional
+
+  epic-3: backlog
+  3-1-maintain-scoped-entity-and-product-profiles: backlog
+  3-2-pin-a-product-baseline-and-feature-inventory: backlog
+  3-3-propose-applicability-by-scope: backlog
+  3-4-map-obligations-and-classify-gaps: backlog
+  3-5-review-implementation-evidence-separately: backlog
+  epic-3-retrospective: optional
+
+  epic-4: backlog
+  4-1-submit-and-assign-scoped-compliance-review: backlog
+  4-2-approve-or-return-a-compliance-scope: backlog
+  4-3-find-assessments-and-deadlines: backlog
+  4-4-compare-revisions-and-preserve-approval-history: backlog
+  epic-4-retrospective: optional
+
+  epic-5: backlog
+  5-1-draft-and-edit-traceable-implementation-stories: backlog
+  5-2-approve-a-delivery-batch: backlog
+  5-3-export-an-approved-scoped-assessment-report: backlog
+  5-4-preview-and-export-jira-ready-csv: backlog
+  5-5-measure-pilot-outcomes-without-document-content: backlog
+  epic-5-retrospective: optional
+
+  epic-6: backlog
+  6-1-configure-and-preview-a-jira-cloud-handoff: backlog
+  6-2-create-and-reconcile-jira-issues-per-story: backlog
+  epic-6-retrospective: optional
