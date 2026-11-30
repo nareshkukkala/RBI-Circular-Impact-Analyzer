@@ -43,6 +43,23 @@ This build uses SQLite in one loopback workspace. Use **Pilot scorecard** to rec
 
 For named accounts, start with `python3 -m circular_app --accounts /path/to/accounts.json`. Keep the file outside the repo with restricted file permissions. Each entry has a unique `name`, a `role` of `analyst`, `compliance`, `product`, or `audit`, a password of at least 12 characters, and `entities` as an array of exact entity names or `null` for workspace-wide access. Workspace-wide analysts provision assessments and catalogs. Scoped accounts can open only granted assessments and their source history. Audit accounts see approved revisions and their associated sources. Set `RBI_AUDIT_RETENTION_DAYS` to restrict the period visible to audit accounts. Database retention and purge remain deployment tasks.
 
+## Production WSGI runtime
+
+The development command above uses Python's `wsgiref` server for local work only; do not expose it as a production edge. Run a supported WSGI server against `circular_app.wsgi:app` with these required environment variables:
+
+```sh
+export RBI_DATA_DIR=/srv/rbi-circular-impact-analyzer
+export RBI_ACCOUNTS_FILE=/etc/rbi-circular-impact-analyzer/accounts.json
+export RBI_AUDIT_RETENTION_DAYS=30 # optional, 1–9999
+gunicorn circular_app.wsgi:app
+```
+
+`RBI_DATA_DIR` must be an existing absolute directory and `RBI_ACCOUNTS_FILE` an existing absolute JSON file in the named-account format above. Invalid paths, accounts, or retention settings fail startup without generating or printing credentials. The production boundary initializes `workspace.sqlite3` in the data directory and emits JSON request events without request bodies, document text, passwords, or provider tokens.
+
+Terminate TLS at an approved reverse proxy or managed ingress before this WSGI server. Do not expose Gunicorn directly to an untrusted network; HTTP Basic credentials and workspace traffic must stay on encrypted transport.
+
+Unauthenticated probes are available at `GET /health/live` and `GET /health/ready`. Liveness reports process availability; readiness checks database access and returns `503` with `{"status":"unavailable"}` when it cannot access the database. Every response includes a bounded `X-Request-ID`; a valid incoming value is propagated and an invalid or missing value is replaced.
+
 ```sh
 python3 -m unittest discover -s tests
 ```

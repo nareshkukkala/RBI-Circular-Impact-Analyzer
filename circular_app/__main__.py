@@ -1,4 +1,5 @@
 import argparse
+from contextlib import closing
 import json
 from email import policy
 from email.parser import BytesParser
@@ -8,6 +9,8 @@ from pathlib import Path
 import os
 import re
 from secrets import token_urlsafe
+import sqlite3
+import time
 from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server
 
@@ -18,6 +21,14 @@ from .catalog import Catalog
 from .pilot import Pilot
 from .inspection import source_view
 from . import workspace
+from .telemetry import emit, emit_request, request_id
+
+
+_DEFAULT_RETENTION = object()
+REQUIRED_RUNTIME_TABLES = frozenset({
+    "source", "supplied_source_link", "workspace_identity", "assessment_revision",
+    "catalog_revision", "pilot_observation",
+})
 
 
 def page(title, body, show_logout=True, role=None):
@@ -237,29 +248,69 @@ def urlencoded(env, limit=200000):
         raise ValueError("Incomplete form.")
     return workspace.values(parse_qs(body.decode(), keep_blank_values=True, max_num_fields=32))
 
-def application(store, password, retrieve=fetch, reviewer_passwords=None, named_accounts=None):
+def application(store, password, retrieve=fetch, reviewer_passwords=None, named_accounts=None,
+                audit_retention=_DEFAULT_RETENTION, logger=None):
     workflow = Workflow(store)
-    configured_retention = os.environ.get("RBI_AUDIT_RETENTION_DAYS", "")
-    if configured_retention and not re.fullmatch(r"[1-9][0-9]{0,3}", configured_retention):
-        raise ValueError("RBI_AUDIT_RETENTION_DAYS must be a positive day count up to 9999.")
-    audit_cutoff = int(configured_retention) if configured_retention else None
+    if audit_retention is _DEFAULT_RETENTION:
+        configured_retention = os.environ.get("RBI_AUDIT_RETENTION_DAYS", "")
+        if configured_retention and not re.fullmatch(r"[1-9][0-9]{0,3}", configured_retention):
+            raise ValueError("RBI_AUDIT_RETENTION_DAYS must be a positive day count up to 9999.")
+        audit_cutoff = int(configured_retention) if configured_retention else None
+    else:
+        audit_cutoff = audit_retention
     catalog, pilot = Catalog(store), Pilot(store)
     accounts = named_accounts or [
         Account(role, role, secret) for role, secret in {"analyst": password, **(reviewer_passwords or {})}.items()
     ]
     csrf = token_urlsafe(32)
 
-    def app(env, start):
+    def handle(env, start):
+        request_started = time.perf_counter()
+        request_marker = env["circular.request_id"]
+        method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
+        account = None
+
         def respond(status, body=b"", content_type="text/html; charset=utf-8", extra=(), inline_pdf=False):
+            status_code = int(status.split(" ", 1)[0])
             start(status, [
                 ("Content-Type", content_type), ("Content-Length", str(len(body))),
                 ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                ("X-Request-ID", request_marker),
                 ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
                                             "form-action 'self'; frame-src 'self'; base-uri 'none'; " +
                                             ("frame-ancestors 'self'; sandbox" if inline_pdf else "frame-ancestors 'none'")),
                 *extra,
             ])
+            if logger:
+                emit_request(
+                    logger,
+                    request_marker,
+                    method,
+                    path,
+                    status_code,
+                    "authenticated" if account else ("probe" if path.startswith("/health/") else "rejected"),
+                    (time.perf_counter() - request_started) * 1000,
+                )
             return [body]
+
+        if method == "GET" and path == "/health/live":
+            return respond("200 OK", b'{"status":"ok"}\n', "application/json; charset=utf-8")
+        if method == "GET" and path == "/health/ready":
+            try:
+                if not Path(store.path).is_file():
+                    raise sqlite3.OperationalError("database file is missing")
+                with closing(store.connect()) as db:
+                    db.execute("SELECT 1").fetchone()
+                    tables = {row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )}
+                    if not REQUIRED_RUNTIME_TABLES.issubset(tables):
+                        raise sqlite3.OperationalError("required schema is unavailable")
+            except Exception:
+                emit(logger, "readiness.failed", request_id=request_marker, outcome="unavailable")
+                return respond("503 Service Unavailable", b'{"status":"unavailable"}\n',
+                               "application/json; charset=utf-8")
+            return respond("200 OK", b'{"status":"ready"}\n', "application/json; charset=utf-8")
 
         account = authenticate(accounts, env.get("HTTP_AUTHORIZATION", ""))
         if account is None:
@@ -279,7 +330,6 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         visible_histories[row["assessment"]] = history
         access_records = [history[0] for history in visible_histories.values()] if restricted else None
         source_ids = {revision["data"]["source_id"] for history in visible_histories.values() for revision in history}
-        method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
         if method == "GET" and path == "/logout":
             # HTTP Basic Auth has no standard logout; return 401 to prompt browser to clear credentials
             return respond("401 Unauthorized", page("Signed out",
@@ -542,6 +592,24 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                                                  supplied_urls=store.supplied_urls(source["id"])))
         return respond("404 Not Found", page("Page unavailable", "<p>Open a publication from the register.</p>", role=user_role))
 
+    def app(env, start):
+        marker = request_id(env.get("HTTP_X_REQUEST_ID"))
+        env["circular.request_id"] = marker
+        try:
+            return handle(env, start)
+        except Exception:
+            method, path = env.get("REQUEST_METHOD", ""), env.get("PATH_INFO", "")
+            start("500 Internal Server Error", [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", "23"), ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"), ("X-Request-ID", marker),
+                ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+            ])
+            if logger:
+                emit_request(logger, marker, method, path, 500, "internal_error",
+                             0)
+            return [b"Internal server error.\n"]
+
     return app
 
 
@@ -561,6 +629,7 @@ def main():
     password = token_urlsafe(18)
     reviewers = {role: token_urlsafe(18) for role in ("compliance", "product")}
     with make_server("127.0.0.1", args.port, application(Store(db), password, reviewer_passwords=reviewers, named_accounts=accounts)) as server:
+        print("WARNING: wsgiref is a development server; use circular_app.wsgi:app behind a supported WSGI server in production.", flush=True)
         print(f"http://127.0.0.1:{server.server_port}", flush=True)
         if accounts is None:
             print(f"user analyst, password {password}", flush=True)

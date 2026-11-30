@@ -1,0 +1,190 @@
+"""Production runtime configuration, probes, correlation, and telemetry tests."""
+
+from base64 import b64encode
+from io import BytesIO, StringIO
+import importlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from wsgiref.util import setup_testing_defaults
+
+from circular_app.__main__ import application
+from circular_app.access import Account
+from circular_app.config import ConfigurationError, RuntimeConfig
+from circular_app.sources import Store
+from circular_app.telemetry import configure_logging, emit
+
+
+class RuntimeTests(unittest.TestCase):
+    def account_json(self):
+        return [{"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}]
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = self.temp.name
+
+    def config(self, accounts=None, **extra):
+        account_file = Path(self.directory) / "accounts.json"
+        account_file.write_text(json.dumps(accounts or self.account_json()), encoding="utf-8")
+        account_file.chmod(0o600)
+        return {
+            "RBI_DATA_DIR": self.directory,
+            "RBI_ACCOUNTS_FILE": str(account_file),
+            **extra,
+        }
+
+    def make_app(self, logger=None, store=None):
+        store = store or Store(Path(self.directory) / "workspace.sqlite3")
+        return application(
+            store,
+            "ignored",
+            named_accounts=[Account("analyst", "analyst", "safe-password-123")],
+            logger=logger or configure_logging(),
+        )
+
+    def request(self, app, path, authorization=None, request_id_value=None):
+        env = {}
+        setup_testing_defaults(env)
+        env.update(PATH_INFO=path, REQUEST_METHOD="GET", CONTENT_LENGTH="0", CONTENT_TYPE="")
+        env["wsgi.input"] = BytesIO()
+        if authorization:
+            env["HTTP_AUTHORIZATION"] = "Basic " + b64encode(authorization.encode()).decode()
+        if request_id_value is not None:
+            env["HTTP_X_REQUEST_ID"] = request_id_value
+        response = {}
+
+        def start(status, headers):
+            response.update(status=int(status.split()[0]), headers=dict(headers))
+
+        body = app(env, start)
+        return response, b"".join(body)
+
+    def test_production_config_requires_absolute_paths_and_valid_retention(self):
+        values = self.config(RBI_AUDIT_RETENTION_DAYS="9999")
+        self.assertEqual(RuntimeConfig.from_env(values).retention_days, 9999)
+        for key, bad in (("RBI_DATA_DIR", "relative"), ("RBI_ACCOUNTS_FILE", "relative.json")):
+            with self.assertRaises(ConfigurationError):
+                RuntimeConfig.from_env(dict(values, **{key: bad}))
+        with self.assertRaises(ConfigurationError):
+            RuntimeConfig.from_env(dict(values, RBI_ACCOUNTS_FILE=str(Path(self.directory) / "missing.json")))
+        for retention in ("0", "10000", "abc"):
+            with self.subTest(retention=retention), self.assertRaises(ConfigurationError):
+                RuntimeConfig.from_env(dict(values, RBI_AUDIT_RETENTION_DAYS=retention))
+        account_file = Path(values["RBI_ACCOUNTS_FILE"])
+        account_file.chmod(0o644)
+        with self.assertRaises(ConfigurationError):
+            RuntimeConfig.from_env(values)
+
+    def test_health_probes_are_unauthenticated_and_safe(self):
+        app = self.make_app()
+        for path, marker in (("/health/live", b'"ok"'), ("/health/ready", b'"ready"')):
+            response, body = self.request(app, path)
+            self.assertEqual(response["status"], 200)
+            self.assertEqual(response["headers"]["Content-Type"], "application/json; charset=utf-8")
+            self.assertEqual(body, b'{"status":' + marker + b'}\n')
+            self.assertNotIn(b"workspace", body)
+            self.assertNotIn(b"password", body)
+
+    def test_readiness_failure_is_generic_and_unauthenticated(self):
+        store = Store(Path(self.directory) / "workspace.sqlite3")
+        stream = StringIO()
+        logger = configure_logging()
+        logger.handlers[0].stream = stream
+        app = self.make_app(logger=logger, store=store)
+        with patch.object(store, "connect", side_effect=RuntimeError("secret SQL and document text")):
+            response, body = self.request(app, "/health/ready")
+        self.assertEqual(response["status"], 503)
+        self.assertEqual(body, b'{"status":"unavailable"}\n')
+        self.assertNotIn(b"secret", body)
+        self.assertIn('"event":"readiness.failed"', stream.getvalue())
+        self.assertNotIn("secret", stream.getvalue())
+        self.assertNotIn("document text", stream.getvalue())
+        Path(store.path).unlink()
+        response, body = self.request(app, "/health/ready")
+        self.assertEqual(response["status"], 503)
+        self.assertFalse(Path(store.path).exists())
+        self.assertEqual(body, b'{"status":"unavailable"}\n')
+
+    def test_request_id_is_bounded_and_telemetry_redacted(self):
+        stream = StringIO()
+        logger = configure_logging()
+        logger.handlers[0].stream = stream
+        app = self.make_app(logger=logger)
+        response, _ = self.request(app, "/health/live")
+        self.assertRegex(response["headers"]["X-Request-ID"], r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+        generated = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertEqual(generated["request_id"], response["headers"]["X-Request-ID"])
+        response, _ = self.request(app, "/health/live", request_id_value="known.request-7")
+        self.assertEqual(response["headers"]["X-Request-ID"], "known.request-7")
+        response, _ = self.request(app, "/", request_id_value="not valid " + "x" * 200)
+        generated = response["headers"]["X-Request-ID"]
+        self.assertLessEqual(len(generated), 64)
+        self.assertRegex(generated, r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+        event = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertEqual(event["event"], "request.completed")
+        self.assertEqual(event["method"], "GET")
+        self.assertEqual(event["route"], "/")
+        self.assertEqual(event["status"], 401)
+        self.assertEqual(event["actor_outcome"], "rejected")
+        self.assertIsInstance(event["duration_ms"], (float, int))
+        self.assertNotIn("body", event)
+        self.assertNotIn("document", stream.getvalue().lower())
+        self.assertNotIn("password", stream.getvalue().lower())
+        emit(logger, "future.event", secret="must-not-log", outcome="safe")
+        self.assertNotIn("must-not-log", stream.getvalue())
+        response, _ = self.request(app, "/password-secret")
+        self.assertEqual(response["status"], 401)
+        self.assertNotIn("password-secret", stream.getvalue())
+        self.assertEqual(json.loads(stream.getvalue().splitlines()[-1])["route"], "/unmatched")
+        response, _ = self.request(app, "/", authorization="analyst:safe-password-123", request_id_value="auth-1")
+        self.assertEqual(response["headers"]["X-Request-ID"], "auth-1")
+        authenticated = json.loads(stream.getvalue().splitlines()[-1])
+        self.assertEqual(authenticated["actor_outcome"], "authenticated")
+
+    def test_unhandled_request_errors_keep_correlation_and_safe_telemetry(self):
+        stream = StringIO()
+        logger = configure_logging()
+        logger.handlers[0].stream = stream
+        store = Store(Path(self.directory) / "workspace.sqlite3")
+        app = self.make_app(logger=logger, store=store)
+        with patch.object(store, "list", side_effect=RuntimeError("document secret")):
+            response, body = self.request(app, "/", authorization="analyst:safe-password-123",
+                                          request_id_value="error-1")
+        self.assertEqual(response["status"], 500)
+        self.assertEqual(response["headers"]["X-Request-ID"], "error-1")
+        self.assertEqual(body, b"Internal server error.\n")
+        self.assertNotIn("document secret", stream.getvalue())
+        self.assertEqual(json.loads(stream.getvalue().splitlines()[-1])["status"], 500)
+
+    def test_production_wsgi_import_fails_closed_for_invalid_accounts(self):
+        values = self.config(accounts=[{"name": "bad", "role": "analyst", "password": "short"}])
+        environment = os.environ.copy()
+        environment.update(values)
+        result = subprocess.run(
+            [sys.executable, "-c", "import circular_app.wsgi"],
+            cwd=Path(__file__).parent.parent, env=environment,
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("short", result.stdout + result.stderr)
+
+    def test_production_factory_loads_accounts_and_rejects_invalid_entries(self):
+        values = self.config()
+        with patch.dict("os.environ", values, clear=False):
+            wsgi = importlib.import_module("circular_app.wsgi")
+        self.assertIsNotNone(wsgi.app)
+        self.assertTrue((Path(self.directory) / "workspace.sqlite3").exists())
+        invalid = self.config(accounts=[{"name": "bad", "role": "analyst", "password": "short"}])
+        with self.assertRaises(ConfigurationError) as error:
+            wsgi.create_app(invalid)
+        self.assertNotIn("short", str(error.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
