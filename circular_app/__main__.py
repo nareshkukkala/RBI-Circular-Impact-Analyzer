@@ -1,0 +1,576 @@
+import argparse
+import json
+from email import policy
+from email.parser import BytesParser
+from hmac import compare_digest
+from html import escape
+from pathlib import Path
+import os
+import re
+from secrets import token_urlsafe
+from urllib.parse import parse_qs
+from wsgiref.simple_server import make_server
+
+from .sources import MAX_BYTES, IntakeError, PublisherRefused, Store, fetch, publisher
+from .workflow import Workflow, active_stories, linked_gap_ids
+from .access import Account, authenticate, configured_accounts
+from .catalog import Catalog
+from .pilot import Pilot
+from .inspection import source_view
+from . import workspace
+
+
+def page(title, body, show_logout=True, role=None):
+    logout_link = '<a href="/logout" style="float:right;margin-left:16px;">Sign out</a>' if show_logout else ''
+    role_badge = ''
+    if role:
+        colors = {"analyst": "#3b3a8f", "compliance": "#814507", "product": "#256029", "audit": "#6b46c1"}
+        color = colors.get(role, "#3b3a8f")
+        role_badge = f'<span style="float:right;margin-left:16px;background:{color};color:white;padding:4px 10px;border-radius:4px;font-size:12px;font-weight:600;">{role.upper()}</span>'
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport"
+content="width=device-width,initial-scale=1"><title>{escape(title)} | Circular Impact Analyzer</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;font:15px/1.6 system-ui,sans-serif;color:#182340;background:#f1f3f8}}
+header{{background:#1c2846;color:white;padding:16px clamp(16px,5vw,56px);font-weight:700}}
+header a{{color:white}} main{{max-width:1100px;margin:auto;padding:28px clamp(16px,5vw,56px)}}
+h1{{font-size:clamp(27px,5vw,42px);line-height:1.12;margin:8px 0 18px}}h2{{font-size:20px}}
+a{{color:#3b3a8f;text-underline-offset:3px}}:focus-visible{{outline:3px solid #5748c2;outline-offset:3px}}
+section{{padding:18px 24px;margin:18px 0;background:white;border:1px solid #d6dbe7;border-radius:8px}}
+label{{font-weight:650;display:block}}input,select,textarea,button{{font:inherit;padding:10px 12px;border:1px solid #8995b1;border-radius:6px}}
+select,textarea{{display:block;max-width:100%;margin:5px 0 7px}}details{{padding:8px 0}}input{{width:min(100%,620px);margin:5px 0 7px}}button{{background:#3b3a8f;color:white;cursor:pointer}}
+small,.muted{{color:#495670}}.error{{border-left:4px solid #814507;background:#fff3d7;padding:10px 14px}}
+.table{{overflow:auto}}table{{border-collapse:collapse;width:100%;text-align:left}}td,th{{padding:10px;border-bottom:1px solid #d6dbe7}}
+dt{{font-weight:650}}dd{{margin:0 0 10px;overflow-wrap:anywhere}}pre{{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}}
+</style></head><body><header><a href="/">RBI Circular Impact Analyzer</a>{role_badge}{logout_link}</header>
+<main><h1>{escape(title)}</h1>{body}</main></body></html>""".encode()
+
+
+def register(store, csrf, error="", url="", saved_sources=(), role=None):
+    entries = store.list()
+    rows = "".join(
+        f'<tr><td><a href="/sources/{entry["id"]}">{escape(entry["title"] or "Title unavailable")}</a>'
+        f'<br><small>{escape(entry["reference"] or "Reference unavailable")}</small></td>'
+        f'<td>{escape(entry["publisher"])}</td><td>v{entry["version"]}</td>'
+        f'<td>{escape(entry["parse_status"])}</td></tr>'
+        for entry in entries
+    )
+    catalog = (
+        f'<div class="table"><table><thead><tr><th scope="col">Publication</th>'
+        '<th scope="col">Publisher</th><th scope="col">Version</th>'
+        f'<th scope="col">Status</th></tr></thead><tbody>{rows}</tbody></table></div>'
+        if rows else '<p class="muted">No publications registered. Import an official circular to begin.</p>'
+    )
+    alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
+    supplied_url = ""
+    if error and url:
+        try:
+            publisher(url)
+        except IntakeError:
+            pass
+        else:
+            supplied_url = escape(url)
+            alert += (
+                f'<p><a href="{supplied_url}" target="_blank" rel="noopener noreferrer">'
+                'Open this publication in your browser</a>, then upload the downloaded PDF below.</p>'
+            )
+    if saved_sources:
+        saved_links = "".join(
+            f'<li><a href="/sources/{source["id"]}">Open saved source version {source["version"]}</a>'
+            f' — {escape(source["publisher"])} — saved {escape(source["imported_at"])} UTC</li>'
+            for source in saved_sources
+        )
+        alert += (
+            '<p>Saved copies associated with this URL. Their current publisher version could not be checked.</p>'
+            f'<ul>{saved_links}</ul>'
+        )
+    return page("Assessment register", f"""
+<p class="muted">Local workspace for registering and inspecting official circulars.</p>
+{workspace.register_link()}
+<section aria-labelledby="import"><h2 id="import">Register a circular</h2>{alert}
+<form action="/sources" method="post">
+<input type="hidden" name="token" value="{csrf}">
+<label for="url">Direct RBI or NPCI publication URL</label>
+<input id="url" name="url" type="url" required maxlength="2048" value="{escape(url)}" placeholder="https://www.rbi.org.in/...">
+<button type="submit">Import circular</button>
+<p><small>For NPCI, choose a circular from the <a href="https://www.npci.org.in/circulars/upi" target="_blank" rel="noopener noreferrer">UPI circulars list (opens in a new tab)</a> and copy its PDF link.</small></p>
+</form>
+<h2>Upload a downloaded PDF</h2>
+<p class="muted" id="upload-help">Use this when the publisher refuses URL import. The record will show customer-supplied provenance and unverified publisher status.</p>
+<form action="/uploads" method="post" enctype="multipart/form-data">
+<input type="hidden" name="token" value="{csrf}">
+<input type="hidden" name="publisher_url" value="{supplied_url}">
+<label for="pdf">PDF file</label>
+<input id="pdf" name="pdf" type="file" accept=".pdf,application/pdf" required aria-describedby="upload-help">
+<button type="submit">Upload PDF</button>
+</form></section><section aria-labelledby="catalog"><h2 id="catalog">Registered publications</h2>{catalog}</section>""", role=role)
+
+def details(source, duplicate, csrf, error="", supplied_urls=(), role=None):
+    if source["publisher"] == "Customer supplied":
+        origin = (("Uploaded filename", source["source_url"]),
+                  ("Publisher verification", "Unverified"),
+                  *(("Submitted publisher URL", url) for url in supplied_urls))
+    else:
+        origin = (("Submitted URL", source["source_url"]), ("Publisher URL", source["final_url"]))
+    labels = (
+        ("Publisher", source["publisher"]), ("Circular reference", source["reference"]),
+        ("Publication date", source["publication_date"]), ("Imported UTC", source["imported_at"]),
+        *origin,
+        ("Content hash (SHA-256)", source["digest"]), ("Parse status", source["parse_status"]),
+    )
+    fields = "".join(f"<dt>{label}</dt><dd>{escape(value or 'Unavailable')}</dd>"
+                     for label, value in labels)
+    note = '<p role="status">This content is already registered.</p>' if duplicate else ""
+    text = source_view(source)
+    source_id = source["id"]
+    extraction = ""
+    if source["content_type"] == "application/pdf":
+        if source["body_text"]:
+            extraction = '<p class="muted">Check extracted text and metadata against the original, especially OCR pages.</p>'
+        else:
+            extraction = f"""
+<form action="/sources/{source_id}/extract" method="post">
+<input type="hidden" name="token" value="{csrf}">
+<button type="submit">Extract PDF text</button>
+</form>
+<p class="muted">Extraction runs locally. Scans may require Poppler and Tesseract, and processing can take several minutes.</p>"""
+    if error:
+        extraction = f'<p role="alert" class="error">{escape(error)}</p>' + extraction
+    return page(source["title"] or "Publication details", f"""
+<a href="/">Back to assessment register</a>{note}
+<section><h2>Source version {source['version']}</h2><dl>{fields}</dl>
+<a href="/sources/{source_id}/original">Download original publication</a></section>
+<section><h2>Extracted text</h2>{extraction}{text}</section>""", role=role)
+
+
+def multipart_fields(env, csrf, allowed):
+    content_type = env.get("CONTENT_TYPE", "")
+    if (not content_type.lower().startswith("multipart/form-data;")
+            or len(content_type) > 512 or not content_type.isascii()
+            or any(ord(ch) < 32 for ch in content_type)):
+        raise IntakeError("Choose a PDF file to upload.")
+    try:
+        length = int(env.get("CONTENT_LENGTH") or 0)
+    except ValueError as exc:
+        raise IntakeError("Invalid upload request.") from exc
+    if not 0 < length <= MAX_BYTES + 16384:
+        raise IntakeError("Upload a PDF no larger than 8 MiB.")
+    body = env["wsgi.input"].read(length)
+    if len(body) != length:
+        raise IntakeError("The upload was interrupted. Choose the PDF and try again.")
+    message = BytesParser(policy=policy.default).parsebytes(
+        b"Content-Type: " + content_type.encode("ascii") + b"\r\n\r\n" + body
+    )
+    parts = list(message.iter_parts())
+    fields = {part.get_param("name", header="content-disposition"): part for part in parts}
+    if message.defects or len(parts) != len(fields) or not {"token", "pdf"} <= fields.keys() or not fields.keys() <= allowed:
+        raise IntakeError("Choose a single PDF file to upload.")
+    token = fields["token"].get_payload(decode=True) or b""
+    if not compare_digest(token, csrf.encode()):
+        raise PermissionError
+    return fields
+
+
+def pdf_attachment(file):
+    filename = (file.get_filename() or "").replace(chr(92), "/").rsplit("/", 1)[-1]
+    filename = "".join(ch for ch in filename if ch.isprintable())[:255]
+    payload = file.get_payload(decode=True) or b""
+    if not filename.lower().endswith(".pdf") or not payload.startswith(b"%PDF-"):
+        raise IntakeError("Choose a valid PDF file.")
+    if len(payload) > MAX_BYTES:
+        raise IntakeError("Upload a PDF no larger than 8 MiB.")
+    return filename, payload
+
+
+def multipart_text(part):
+    try:
+        return (part.get_payload(decode=True) or b"").decode("utf-8")
+    except UnicodeError as exc:
+        raise IntakeError("Enter valid UTF-8 text.") from exc
+
+
+def uploaded_pdf(env, csrf):
+    fields = multipart_fields(env, csrf, {"token", "pdf", "publisher_url"})
+    filename, payload = pdf_attachment(fields["pdf"])
+    supplied_url = ""
+    if "publisher_url" in fields:
+        supplied_url = multipart_text(fields["publisher_url"])
+        if supplied_url:
+            publisher(supplied_url)
+    return filename, payload, supplied_url
+
+
+
+def pin_catalog(catalog, fields):
+    fields.pop("profile_snapshot", None)
+    fields.pop("baseline_snapshot", None)
+    for kind in ("profile", "baseline"):
+        selection = fields.get(kind + "_pin", "")
+        if not selection:
+            continue
+        if not re.fullmatch(r"[0-9]{1,18}:[0-9]{1,18}", selection):
+            raise IntakeError("Choose a saved catalog version.")
+        identifier, version = map(int, selection.split(":"))
+        row = catalog.get(kind, identifier, version)
+        if not row:
+            raise IntakeError("The selected catalog version is unavailable.")
+        data = row["data"]
+        if kind == "profile":
+            fields.update({key: data[key] for key in ("entity", "product", "owner", "classification")})
+            fields["profile"] = "\n".join(
+                f"{key.replace('_', ' ').capitalize()}: {data[key]}"
+                for key in ("business_model", "role", "partner", "profile") if data[key]
+            )
+        else:
+            if fields.get("product") != data["product"]:
+                raise IntakeError("Select a baseline for the assessment product.")
+            fields["baseline"] = data["text"]
+        fields[kind + "_snapshot"] = {"id": identifier, "version": version, **data}
+
+
+def urlencoded(env, limit=200000):
+    length = int(env.get("CONTENT_LENGTH") or 0)
+    if not 0 < length <= limit:
+        raise ValueError("Invalid form size.")
+    body = env["wsgi.input"].read(length)
+    if len(body) != length:
+        raise ValueError("Incomplete form.")
+    return workspace.values(parse_qs(body.decode(), keep_blank_values=True, max_num_fields=32))
+
+def application(store, password, retrieve=fetch, reviewer_passwords=None, named_accounts=None):
+    workflow = Workflow(store)
+    configured_retention = os.environ.get("RBI_AUDIT_RETENTION_DAYS", "")
+    if configured_retention and not re.fullmatch(r"[1-9][0-9]{0,3}", configured_retention):
+        raise ValueError("RBI_AUDIT_RETENTION_DAYS must be a positive day count up to 9999.")
+    audit_cutoff = int(configured_retention) if configured_retention else None
+    catalog, pilot = Catalog(store), Pilot(store)
+    accounts = named_accounts or [
+        Account(role, role, secret) for role, secret in {"analyst": password, **(reviewer_passwords or {})}.items()
+    ]
+    csrf = token_urlsafe(32)
+
+    def app(env, start):
+        def respond(status, body=b"", content_type="text/html; charset=utf-8", extra=(), inline_pdf=False):
+            start(status, [
+                ("Content-Type", content_type), ("Content-Length", str(len(body))),
+                ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                                            "form-action 'self'; frame-src 'self'; base-uri 'none'; " +
+                                            ("frame-ancestors 'self'; sandbox" if inline_pdf else "frame-ancestors 'none'")),
+                *extra,
+            ])
+            return [body]
+
+        account = authenticate(accounts, env.get("HTTP_AUTHORIZATION", ""))
+        if account is None:
+            return respond("401 Unauthorized", page("Sign in", "<p>Use the local analyst credentials.</p>", show_logout=False),
+                           extra=(("WWW-Authenticate", 'Basic realm="Circular workspace"'),))
+        actor = account.role
+        user_role = account.role
+        restricted = account.entities is not None or actor == "audit"
+        visible_histories = {}
+        if restricted:
+            for row in workflow.records():
+                if account.permits(row["data"]["entity"]):
+                    history = [revision for revision in workflow.history(row["assessment"], visible_days=audit_cutoff if actor == "audit" else None)
+                               if account.permits(revision["data"]["entity"])
+                               and (actor != "audit" or revision["data"]["compliance"])]
+                    if history:
+                        visible_histories[row["assessment"]] = history
+        access_records = [history[0] for history in visible_histories.values()] if restricted else None
+        source_ids = {revision["data"]["source_id"] for history in visible_histories.values() for revision in history}
+        method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
+        if method == "GET" and path == "/logout":
+            # HTTP Basic Auth has no standard logout; return 401 to prompt browser to clear credentials
+            return respond("401 Unauthorized", page("Signed out",
+                "<p>You have been signed out. <strong>Close this browser tab</strong> "
+                "to fully clear your credentials.</p>"
+                '<p><a href="/">Return to workspace</a></p>', show_logout=False),
+                extra=(("WWW-Authenticate", 'Basic realm="Circular workspace"'),))
+
+        if restricted and path == "/":
+            return respond("303 See Other", extra=(("Location", "/assessments"),))
+        if method == "GET" and path == "/":
+            return respond("200 OK", register(store, csrf))
+        if path == "/assessments" and method == "GET":
+            try:
+                filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=10))
+            except ValueError:
+                return respond("400 Bad Request", page("Invalid filters", '<a href="/assessments">Reset filters</a>'))
+            return respond("200 OK", page("Assessments", workspace.register(workflow, [source for source in store.list() if not restricted or source["id"] in source_ids],
+                                                          actor, csrf, filters,
+                                                          records=access_records, catalog=catalog if not restricted else None), role=user_role))
+        if path in {"/catalog", "/catalog/profile", "/catalog/baseline", "/catalog/baseline_pdf", "/pilot"}:
+            if restricted:
+                return respond("404 Not Found")
+            is_pilot = path == "/pilot"
+            def render(service, role, csrf_token, error=""):
+                if is_pilot:
+                    return workspace.pilot_page(service, role, csrf_token, error, workflow.activity_metrics())
+                return workspace.settings(service, role, csrf_token, error)
+            service = pilot if is_pilot else catalog
+            heading = "Pilot scorecard" if is_pilot else "Profiles and baselines"
+            if method == "GET" and path in {"/catalog", "/pilot"}:
+                return respond("200 OK", page(heading, render(service, actor, csrf), role=user_role))
+            if method == "POST" and path != "/catalog":
+                try:
+                    if path == "/catalog/baseline_pdf":
+                        if actor not in {"analyst", "product"}:
+                            raise PermissionError
+                        parts = multipart_fields(env, csrf, {
+                            "token", "pdf", "record_id", "expected", "name", "product", "owner", "features",
+                        })
+                        _, raw = pdf_attachment(parts["pdf"])
+                        fields = {key: multipart_text(part) for key, part in parts.items() if key not in {"pdf", "token"}}
+                        fields.update(document=raw, format="pdf")
+                    else:
+                        fields = urlencoded(env, 300000)
+                        if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                            raise PermissionError
+                    if is_pilot:
+                        pilot.record(fields, actor, identity=account.name)
+                    else:
+                        kind = "profile" if path.endswith("/profile") else "baseline"
+                        catalog.save(kind, fields, actor, int(fields["record_id"]) if fields.get("record_id") else None,
+                                     int(fields["expected"]) if fields.get("expected") else None,
+                                     identity=account.name)
+                except PermissionError:
+                    return respond("403 Forbidden")
+                except (IntakeError, ValueError) as exc:
+                    return respond("422 Unprocessable Entity", page(heading, render(service, actor, csrf, str(exc)), role=user_role))
+                return respond("303 See Other", extra=(("Location", "/pilot" if is_pilot else "/catalog"),))
+        assessment = re.fullmatch(r"/assessments/([0-9]{1,18})(?:/([a-z_]+))?", path)
+        if assessment and restricted and not any(row["assessment"] == int(assessment[1]) for row in access_records):
+            return respond("404 Not Found")
+        if assessment and method == "GET" and not assessment[2]:
+            assessment_id = int(assessment[1])
+            records = visible_histories[assessment_id] if restricted else workflow.history(assessment_id)
+            if records:
+                requested = env.get("QUERY_STRING", "").removeprefix("revision=")
+                revision = int(requested) if re.fullmatch(r"[0-9]{1,18}", requested) else None
+                if revision is not None and not any(record["revision"] == revision for record in records):
+                    return respond("404 Not Found")
+                return respond("200 OK", page("Assessment", workspace.detail(records, actor, csrf, requested=revision), role=user_role))
+        if method == "POST" and (path == "/assessments" or assessment and assessment[2]):
+            try:
+                length = int(env.get("CONTENT_LENGTH") or 0)
+                if not 0 < length <= 200000:
+                    raise ValueError
+                fields = workspace.values(parse_qs(env["wsgi.input"].read(length).decode(),
+                                                   keep_blank_values=True, max_num_fields=32))
+            except ValueError:
+                return respond("400 Bad Request")
+            if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                return respond("403 Forbidden")
+            if actor == "audit":
+                return respond("403 Forbidden")
+            identifier = int(assessment[1]) if assessment else None
+            try:
+                if identifier is None:
+                    if actor != "analyst" or restricted:
+                        raise IntakeError("A workspace-wide Analyst must create assessments.")
+                    pin_catalog(catalog, fields)
+                    identifier = workflow.create(int(fields.get("source_id", 0)), fields, account.name)
+                else:
+                    action = assessment[2]
+                    if action == "preview_csv":
+                        from .delivery import csv_export, csv_mapping_from_env
+                        history = workflow.history(identifier)
+                        if (actor not in {"analyst", "product"} or not history
+                                or history[0]["revision"] != int(fields.get("revision", 0))
+                                or not history[0]["data"]["product_approval"]):
+                            raise IntakeError("Current Product approval is required to preview this CSV.")
+                        contents = csv_export(active_stories(history[0]["data"]), csv_mapping_from_env()).decode()
+                        return respond("200 OK", page("Jira CSV preview",
+                            f'<pre>{escape(contents)}</pre><a href="/assessments/{identifier}">Back</a>', role=user_role))
+                    if action in {"jira_preview", "jira_create", "jira_batch", "jira_reconcile"}:
+                        from .delivery import JiraClient, jira_config_from_env, workspace_origin
+                        config = jira_config_from_env()
+                        if not config:
+                            raise IntakeError("Direct Jira is disabled. Use approved CSV export.")
+                        origin = workspace_origin()
+                        if action in {"jira_create", "jira_batch"} and not origin:
+                            raise IntakeError("Set the deployed HTTPS workspace origin before creating Jira issues.")
+                        client = JiraClient(config)
+                        expected = int(fields.get("revision", 0))
+                        if action == "jira_batch":
+                            workflow.jira_batch(identifier, expected, actor, client,
+                                                identity=account.name, origin=origin)
+                            return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
+                        result = workflow.jira(identifier, expected, actor, action,
+                                               fields.get("story", ""), client, identity=account.name, origin=origin)
+                        if action == "jira_preview":
+                            return respond("200 OK", page("Jira payload preview",
+                                f'<pre>{escape(json.dumps(result, indent=2))}</pre><a href="/assessments/{identifier}">Back</a>', role=user_role))
+                        return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
+                    if action == "dependency" and restricted and fields.get("linked_source"):
+                        linked_id = fields["linked_source"]
+                        if not re.fullmatch(r"[0-9]{1,18}", linked_id) or int(linked_id) not in source_ids:
+                            return respond("404 Not Found")
+                    if action == "repin" and restricted:
+                        return respond("403 Forbidden")
+                    if action == "submit":
+                        history = workflow.history(identifier)
+                        entity = history[0]["data"]["entity"] if history else ""
+                        if not any(candidate.name == fields.get("reviewer") and candidate.role == "compliance"
+                                   and candidate.permits(entity) for candidate in accounts):
+                            raise IntakeError("Assign a Compliance reviewer with access to this entity.")
+                    if action == "revise":
+                        fields.pop("profile_snapshot", None)
+                        fields.pop("baseline_snapshot", None)
+                        history = workflow.history(identifier)
+                        if history and not restricted:
+                            before = history[0]["data"]
+                            for kind in ("profile", "baseline"):
+                                if not fields.get(kind) and not fields.get(kind + "_pin"):
+                                    fields[kind] = before[kind]
+                            fields.setdefault("product", before["product"])
+                            pin_catalog(catalog, fields)
+                            if (fields.get("entity", before["entity"]) != before["entity"]
+                                    or fields["product"] != before["product"]):
+                                raise IntakeError("Create a separate assessment for a different scope.")
+                            for kind in ("profile", "baseline"):
+                                if not fields.get(kind + "_snapshot") and fields[kind] == before[kind]:
+                                    fields[kind + "_snapshot"] = before.get(kind + "_snapshot")
+                    data = workflow.mutate(identifier, int(fields.get("revision", 0)), actor, action, fields,
+                                           identity=account.name)
+                    if action == "export_report":
+                        report = {key: value for key, value in data.items() if key not in {"source_text", "baseline"}}
+                        for kind in ("profile_snapshot", "baseline_snapshot"):
+                            if snapshot := report.get(kind):
+                                report[kind] = {key: snapshot[key] for key in ("id", "version", "digest") if key in snapshot}
+                        report["stories"] = active_stories(data) if report["product_approval"] else []
+                        report["exported_by"] = account.name
+                        report["exported_at"] = data["exports"][-1]["timestamp"]
+                        report["assessment"] = identifier
+                        report["revision"] = int(fields["revision"])
+                        body = json.dumps(report, ensure_ascii=False, indent=2).encode()
+                        return respond("200 OK", body, "application/json",
+                                       extra=(("Content-Disposition", 'attachment; filename="assessment.json"'),))
+                    if action == "export_csv":
+                        from .delivery import csv_export
+                        export = data["exports"][-1]
+                        origin = export["origin"]
+                        approved = data["product_approval"]["revision"] if "revision" in data["product_approval"] else fields["revision"]
+                        stories = [{**row, "id": f"{identifier}-{row['id']}", "status": "Product approved",
+                                    "source_url": origin + row["source_url"],
+                                    "gap_id": "\n".join(
+                                        f"{origin}/assessments/{identifier}?revision={approved}#gap-{gap_id}"
+                                        for gap_id in linked_gap_ids(row)
+                                    )}
+                                   for row in active_stories(data)]
+                        return respond("200 OK", csv_export(stories, export["mapping"]), "text/csv; charset=utf-8",
+                                       extra=(("Content-Disposition", 'attachment; filename="stories.csv"'),))
+            except (IntakeError, ValueError) as exc:
+                records = workflow.history(identifier) if identifier else []
+                if records:
+                    return respond("422 Unprocessable Entity", page("Assessment", workspace.detail(records, actor, csrf, str(exc)), role=user_role))
+                return respond("422 Unprocessable Entity", page("Assessment unavailable",
+                               f'<p role="alert">{escape(str(exc))}</p><a href="/assessments">Back to assessments</a>', role=user_role))
+            return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
+        if method == "POST" and (path in {"/sources", "/uploads"} or path.endswith("/extract")) and (actor != "analyst" or restricted):
+            return respond("403 Forbidden")
+        if method == "POST" and path == "/sources":
+            try:
+                length = int(env.get("CONTENT_LENGTH") or 0)
+                if not 0 < length <= 8192:
+                    raise ValueError
+                data = parse_qs(env["wsgi.input"].read(length).decode("utf-8"), max_num_fields=5)
+            except ValueError:
+                return respond("400 Bad Request", register(store, csrf, "Invalid import request."))
+            if not compare_digest(data.get("token", [""])[0].encode(), csrf.encode()):
+                return respond("403 Forbidden", page("Import unavailable", "<p>Reload the register and try again.</p>", role=user_role))
+            try:
+                url = data.get("url", [""])[0].strip()
+                issuer = publisher(url)
+                final_url, media, raw = retrieve(url)
+                source_id, created = store.save(url, final_url, issuer, media, raw)
+            except PublisherRefused as exc:
+                return respond("422 Unprocessable Entity",
+                               register(store, csrf, str(exc), url, store.saved_sources_for_url(url)))
+            except IntakeError as exc:
+                return respond("422 Unprocessable Entity", register(store, csrf, str(exc), url))
+            suffix = "" if created else "?duplicate=1"
+            return respond("303 See Other", extra=(("Location", f"/sources/{source_id}{suffix}"),))
+        if method == "POST" and path == "/uploads":
+            try:
+                filename, raw, supplied_url = uploaded_pdf(env, csrf)
+                source_id, created = store.save(
+                    filename, f"upload:{filename}", "Customer supplied", "application/pdf", raw
+                )
+                if supplied_url:
+                    store.link_supplied_url(source_id, supplied_url)
+            except PermissionError:
+                return respond("403 Forbidden", page("Upload unavailable", "<p>Reload the register and try again.</p>", role=user_role))
+            except IntakeError as exc:
+                return respond("422 Unprocessable Entity", register(store, csrf, str(exc)))
+            suffix = "" if created else "?duplicate=1"
+            return respond("303 See Other", extra=(("Location", f"/sources/{source_id}{suffix}"),))
+        extract_match = re.fullmatch(r"/sources/([0-9]{1,18})/extract", path)
+        if method == "POST" and extract_match:
+            try:
+                length = int(env.get("CONTENT_LENGTH") or 0)
+                if not 0 < length <= 256:
+                    raise ValueError
+                data = parse_qs(env["wsgi.input"].read(length).decode("utf-8"), max_num_fields=1)
+            except ValueError:
+                return respond("400 Bad Request")
+            if not compare_digest(data.get("token", [""])[0].encode(), csrf.encode()):
+                return respond("403 Forbidden")
+            source_id = int(extract_match[1])
+            try:
+                if store.extract_pdf(source_id):
+                    return respond("303 See Other", extra=(("Location", f"/sources/{source_id}"),))
+            except IntakeError as exc:
+                return respond("422 Unprocessable Entity", details(store.get(source_id), False, csrf, str(exc), store.supplied_urls(source_id)))
+        match = re.fullmatch(r"/sources/([0-9]{1,18})(/original|/preview)?", path)
+        if method == "GET" and match:
+            if restricted and int(match[1]) not in source_ids:
+                return respond("404 Not Found")
+            source = store.get(int(match[1]))
+            if source:
+                if match[2] == "/preview":
+                    if source["content_type"] != "application/pdf":
+                        return respond("404 Not Found")
+                    return respond("200 OK", source["raw"], "application/pdf",
+                                   extra=(("Content-Disposition", "inline"),), inline_pdf=True)
+                if match[2] == "/original":
+                    extension = "pdf" if source["content_type"] == "application/pdf" else "html"
+                    return respond("200 OK", source["raw"], "application/octet-stream",
+                                   extra=(("Content-Disposition", f'attachment; filename="source-{source["id"]}.{extension}"'),))
+                return respond("200 OK", details(source, env.get("QUERY_STRING") == "duplicate=1", csrf,
+                                                 supplied_urls=store.supplied_urls(source["id"])))
+        return respond("404 Not Found", page("Page unavailable", "<p>Open a publication from the register.</p>", role=user_role))
+
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run the local Circular Impact Analyzer workspace.")
+    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--data-dir", type=Path, default=Path.home() / ".rbi-circular-impact-analyzer")
+    parser.add_argument("--accounts", type=Path, help="JSON file of named workspace accounts and entity grants")
+    args = parser.parse_args()
+    try:
+        accounts = configured_accounts(args.accounts) if args.accounts else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    args.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = args.data_dir / "workspace.sqlite3"
+    db.touch(mode=0o600, exist_ok=True)
+    password = token_urlsafe(18)
+    reviewers = {role: token_urlsafe(18) for role in ("compliance", "product")}
+    with make_server("127.0.0.1", args.port, application(Store(db), password, reviewer_passwords=reviewers, named_accounts=accounts)) as server:
+        print(f"http://127.0.0.1:{server.server_port}", flush=True)
+        if accounts is None:
+            print(f"user analyst, password {password}", flush=True)
+            for role, secret in reviewers.items():
+                print(f"user {role}, password {secret}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

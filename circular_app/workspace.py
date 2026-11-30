@@ -1,0 +1,341 @@
+"""Server-rendered assessment workspace."""
+from html import escape
+import json
+import re
+
+from .sources import IntakeError
+from .workflow import blockers
+
+
+ACTIONS = {
+    "repin": ("Review a new source version", "analyst", ["source_id*", "reason*"]),
+    "revise": ("Revise profile and baseline", "analyst", ["profile", "baseline", "profile_pin", "baseline_pin"]),
+    "generate": ("Propose obligations from source", "analyst", []),
+    "generate_model": ("Propose with configured model", "analyst", []),
+    "obligation": ("Add a cited obligation", "analyst", ["target", "quote*", "action*", "actor", "condition", "exception", "locator"]),
+    "split": ("Split an obligation", "analyst", ["target*", "quote*", "claim*", "second_quote*", "second_claim*"]),
+    "merge": ("Merge two obligations", "analyst", ["target*", "second*", "quote*", "claim*"]),
+    "triage": ("Triage a proposed obligation", "analyst",
+               ["target*", "decision:Ready for review|Needs information|Exclude proposal", "reason*", "information_owner"]),
+    "disposition": ("Review obligation and applicability", "compliance",
+                    ["target*", "decision:Confirmed|Rejected|Needs review",
+                     "applicability:Needs review|Applicable|Conditionally applicable|Not applicable", "reason*"]),
+    "dependency": ("Record or revise a document dependency", "analyst compliance",
+                   ["target", "kind:Amends|Supersedes|Clarifies|Extends|Annexure|Source coverage", "value", "linked_source", "quote", "reason*", "information_owner", "blocking:yes|no"]),
+    "date": ("Record or revise a date", "analyst compliance",
+             ["target", "kind:Publication|Effective|Implementation|Reporting|Internal", "value", "trigger_date", "quote", "reason*", "information_owner", "blocking:yes|no"]),
+    "gap": ("Map or revise a gap", "analyst product",
+            ["target", "obligation*", "feature*", "owner*", "reason*", "next_action*", "destination:Existing feature|New feature|Manual process|Partner-owned work", "excerpt",
+             "classification:Covered in baseline|Partially covered|Missing from baseline|Conflicts with baseline|Insufficient evidence|Not applicable", "blocking:no|yes"]),
+    "evidence": ("Submit implementation evidence", "analyst product", ["target*", "evidence*", "evidence_owner*", "evidence_date*"]),
+    "verify": ("Review implementation evidence", "compliance", ["target*", "decision:accept|reject", "reason*"]),
+    "submit": ("Submit for Compliance review", "analyst", ["reviewer*"]),
+    "compliance": ("Decide Compliance scope", "compliance", ["decision:approve|return", "reason*", "date_disposition"]),
+    "story": ("Draft or edit a delivery story", "analyst product",
+              ["target", "gap_id*", "title*", "type", "description*", "expected_behavior",
+               "behavior_basis:Product decision|Sourced obligation", "behavior_quote", "acceptance_criteria*",
+               "owner*", "dependencies", "verification_method*", "due_date", "date_reason"]),
+    "group": ("Group two stories", "analyst product", ["target*", "second*", "title*"]),
+    "split_story": ("Split a story", "analyst product", ["target*", "title*", "second_title*"]),
+    "product_submit": ("Submit batch for Product review", "analyst product", []),
+    "product": ("Approve delivery batch", "product", ["reason*"]),
+    "export_report": ("Export approved assessment", "analyst compliance product", []),
+    "preview_csv": ("Preview Jira-ready CSV", "analyst product", []),
+    "export_csv": ("Export Jira-ready CSV", "analyst product", []),
+    "draft_from_gap": ("Draft from an approved gap", "analyst product", ["gap_id*"]),
+}
+
+GROUPS = (
+    ("Source review", ("obligations", "dependencies", "dates"), ("repin", "generate", "generate_model", "obligation", "split", "merge", "triage", "disposition", "dependency", "date")),
+    ("Gap matrix", ("gaps",), ("revise", "gap", "evidence", "verify")),
+    ("Story editor", ("stories",), ("draft_from_gap", "story", "group", "split_story", "product_submit", "product", "preview_csv", "export_csv")),
+    ("Approval and history", ("exports",), ("submit", "compliance", "export_report")),
+)
+MULTILINE = {"profile", "baseline", "quote", "description", "acceptance_criteria", "excerpt", "reason", "second_quote", "claim", "second_claim", "document", "features", "expected_behavior", "behavior_quote"}
+
+
+def field(spec):
+    name, separator, options = spec.partition(":")
+    required = name.endswith("*")
+    name = name.rstrip("*")
+    label = name.replace("_", " ").capitalize()
+    if name == "target":
+        label = "Existing record ID" if required else "Existing record ID (blank to add)"
+    flag = " required" if required else ""
+    if separator:
+        values = "".join(f"<option>{escape(value)}</option>" for value in options.split("|"))
+        control = f'<select name="{name}">{values}</select>'
+    elif name in MULTILINE:
+        control = f'<textarea name="{name}" rows="3" maxlength="30000"{flag}></textarea>'
+    else:
+        control = f'<input name="{name}" maxlength="300"{flag}>'
+    return f'<label>{label}{control}</label>'
+
+
+def form(url, csrf, label, fields, revision=None):
+    fields_html = "".join(field(spec) for spec in fields)
+    guard = "" if revision is None else f'<input type="hidden" name="revision" value="{revision}">'
+    return (
+        f'<form method="post" action="{url}"><input type="hidden" name="token" value="{csrf}">'
+        f'{guard}{fields_html}<button>{escape(label)}</button></form>'
+    )
+
+
+def register_link():
+    return '<p><a href="/assessments">Open assessment workspace</a></p>'
+
+
+def register(flow, sources, actor, csrf, filters, records=None, catalog=None):
+    rows = []
+    query = filters.get("q", "").casefold().strip()
+    state = filters.get("state", "")
+    issuer = filters.get("issuer", "")
+    gap_kind = filters.get("gap", "")
+    deadline = filters.get("deadline", "")
+    exact = {key: filters.get(key, "").strip() for key in ("entity", "product", "owner", "reference")}
+    source_by_id = {source["id"]: source for source in sources}
+    for record in flow.records() if records is None else records:
+        data = record["data"]
+        source = source_by_id.get(data["source_id"])
+        if issuer and (not source or source["publisher"] != issuer):
+            continue
+        values = {key: data[key] for key in ("entity", "product", "owner")}
+        values["reference"] = (source["reference"] or "") if source else ""
+        if any(value and value.casefold() != values[key].casefold() for key, value in exact.items()):
+            continue
+        if state and data["state"] != state:
+            continue
+        if gap_kind and not any(row["classification"].casefold() == gap_kind.casefold() for row in data["gaps"]):
+            continue
+        if deadline and not any(row["value"] == deadline for row in data["dates"]):
+            continue
+        if query and not any(query in str(value).casefold() for value in
+                             (data["entity"], data["product"], data["owner"],
+                              source["reference"] if source else "", source["title"] if source else "")):
+            continue
+        problems = blockers(data)
+        deadlines = ", ".join(f"{row['kind']}: {row['value'] or 'Unknown'}" for row in data["dates"])
+        identity = record["assessment"]
+        rows.append(
+            f'<tr><td><a href="/assessments/{identity}">{escape(data["entity"])} / {escape(data["product"])}</a>'
+            f'</td><td>{escape(data["owner"])}</td><td>{escape(data["state"])}</td>'
+            f'<td>{escape("; ".join(problems) or "None")}</td><td>{escape(deadlines or "Unknown")}</td></tr>'
+        )
+    table = (
+        '<div class="table"><table><thead><tr><th>Scope</th><th>Owner</th><th>State</th>'
+        '<th>Review blockers</th><th>Dates</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>'
+        if rows else "<p>No assessments match.</p>"
+    )
+    search = (
+        f'<form method="get"><label>Search assessments<input name="q" value="{escape(query)}"></label>'
+        f'<label>Issuer<input name="issuer" value="{escape(issuer)}"></label>'
+        f'<label>State<input name="state" value="{escape(state)}"></label>'
+        f'<label>Gap classification<input name="gap" value="{escape(gap_kind)}"></label>'
+        f'<label>Deadline<input type="date" name="deadline" value="{escape(deadline)}"></label>'
+        + "".join(f'<label>{key.capitalize()}<input name="{key}" value="{escape(value)}"></label>'
+                  for key, value in exact.items())
+        + '<button>Filter</button></form>' 
+    )
+    create = ""
+    if actor == "analyst" and sources and records is None:
+        choices = "".join(
+            f'<option value="{s["id"]}">{escape(s["title"] or s["reference"] or "Untitled source")} · v{s["version"]}</option>'
+            for s in sources
+        )
+        create_form = form("/assessments", csrf, "Create assessment",
+                           ["entity", "product", "owner", "classification", "profile", "baseline"])
+        create_form = create_form.replace(
+            '<label>Entity', f'<label>Source version<select name="source_id" required>{choices}</select></label><label>Entity', 1
+        )
+        if catalog:
+            selects = []
+            for kind in ("profile", "baseline"):
+                options = "".join(
+                    f'<option value="{row["id"]}:{row["version"]}">'
+                    f'{escape(row["data"].get("name") or row["data"]["entity"])} / '
+                    f'{escape(row["data"]["product"])} · v{row["version"]}</option>'
+                    for row in catalog.list(kind)
+                )
+                selects.append(f'<label>Saved {kind}<select name="{kind}_pin">'
+                               f'<option value="">Enter manually</option>{options}</select></label>')
+            create_form = create_form.replace('<label>Entity', "".join(selects) + '<label>Entity', 1)
+        create = f"<section><h2>New assessment</h2>{create_form}</section>"
+    metrics = "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in (flow.scorecard() if records is None else {"Visible assessments": len(records)}).items())
+    settings = ('<p><a href="/catalog">Profiles and baselines</a> · <a href="/pilot">Pilot scorecard</a></p>'
+                if records is None else "")
+    return (f'<p>Workspace role <strong>{escape(actor)}</strong></p>{settings}'
+
+            f'<section>{search}{table}</section>{create}'
+            f'<section><h2>Local workflow counts</h2><dl>{metrics}</dl>'
+            '<p>Benchmark and time-savings metrics require pilot data.</p></section>')
+
+
+def record_list(rows, dataset=""):
+    if not rows:
+        return "<p>No records yet.</p>"
+    return "".join(
+        (f'<article id="gap-{row["id"]}">' if dataset == "gaps" else "<article>") + "<h3>Record " + str(row["id"]) + "</h3><dl>" + "".join(
+            f'<dt>{escape(key.replace("_", " ").capitalize())}</dt><dd>{escape(str(value))}</dd>'
+            for key, value in row.items() if key != "id" and value not in (None, "")
+        ) + "</dl></article>" for row in rows
+    )
+
+
+def detail(records, actor, csrf, error="", requested=None):
+    latest = records[0]
+    record = next((row for row in records if row["revision"] == requested), latest)
+    data = record["data"]
+    identifier, rev = record["assessment"], record["revision"]
+    editable = latest["revision"] == rev
+    links = (
+        f'<p><a href="/assessments">All assessments</a> · '
+        f'<a href="/sources/{data["source_id"]}">View source v{data["source_version"]}</a></p>'
+    )
+    summary = (
+        f'<p>{escape(data["entity"])} / {escape(data["product"])} · Revision {rev} · '
+        f'{escape(data["state"])} · Role {escape(actor)}'
+        f'{" · Historical view" if not editable else ""}</p>'
+    )
+    issues = blockers(data)
+    blocker_rows = []
+    for dependency in data["dependencies"]:
+        if dependency.get("blocking") != "yes":
+            continue
+        candidate_status = dependency.get("candidate_status")
+        status = "unresolved" + (f" ({candidate_status})" if candidate_status else "")
+        detail = f" — owner: {dependency.get('information_owner') or 'Unassigned'}; status: {status}"
+        quote = f"<blockquote><pre>{escape(dependency['quote'])}</pre></blockquote>" if dependency.get("quote") else ""
+        blocker_rows.append(f"<li>{escape(dependency['kind'])} {escape(str(dependency.get('value') or ''))}"
+                            f"{escape(detail)}{quote}</li>")
+    issues_html = ("<ul>" + "".join(f"<li>{escape(issue)}</li>" for issue in issues)
+                   + "".join(blocker_rows) + "</ul>") if issues else ""
+    error_html = f'<p class="error" role="alert">{escape(error)}</p>' if error else ""
+    pins = " · ".join(
+        f"{kind.capitalize()} {pin['id']} v{pin['version']}" for kind in ("profile", "baseline")
+        if (pin := data.get(kind + "_snapshot"))
+    )
+    snapshot = (f'<details><summary>Pinned profile and baseline</summary><p>{escape(pins)}</p><p>{escape(data["classification"])}</p>'
+
+                f'<pre>{escape(data["profile"])}</pre><pre>{escape(data["baseline"])}</pre></details>')
+    approval_summary = ""
+    if data.get("reviewer"):
+        approval_summary = f'<p>Assigned Compliance reviewer: {escape(data["reviewer"])}</p>'
+    if data.get("return_reason"):
+        approval_summary += f'<p>Compliance return: {escape(data["return_reason"])}</p>'
+    for label, decision in (("Compliance", data["compliance"]), ("Product", data["product_approval"])):
+        if decision:
+            approval_summary += f'<p>{label} approval · {escape(decision["actor"])} · {escape(decision["reason"])}</p>'
+    output = [links, summary, error_html, issues_html, approval_summary, snapshot]
+    for title, datasets, actions in GROUPS:
+        output.append(f"<section><h2>{title}</h2>")
+        if title == "Source review":
+            source = data["source_text"]
+            if source:
+                output.append(
+                    '<details><summary>Pinned source text</summary>'
+                    f'<pre>{escape(source[:60000])}</pre>'
+                    + ('<p>Showing the first 60,000 characters.</p>' if len(source) > 60000 else '')
+                    + '</details>'
+                )
+            candidates = {key: data.get(key, []) for key in ("candidate_dates", "candidate_references",
+                                                              "post_approval_proposals", "generation_runs")}
+            if any(candidates.values()):
+                output.append(f'<details><summary>Candidate dates and references</summary><pre>{escape(json.dumps(candidates, indent=2))}</pre></details>')
+        for dataset in datasets:
+            output.append(f"<h3>{dataset.replace('_', ' ').capitalize()}</h3>{record_list(data[dataset], dataset)}")
+        if editable:
+            for action in actions:
+                label, roles, fields = ACTIONS[action]
+                if actor in roles.split():
+                    output.append(f'<details><summary>{escape(label)}</summary>' +
+                                  form(f"/assessments/{identifier}/{action}", csrf, label, fields, rev) + '</details>')
+        output.append("</section>")
+    if actor == "product" and editable:
+        output.append(jira_controls(identifier, rev, csrf, data["jira"]))
+    entries = "".join(
+        f'<li><a href="?revision={r["revision"]}">Revision {r["revision"]}</a>'
+        f' · {escape(r["event"])} · {escape(r["actor"])} · {escape(r["created"])} UTC</li>'
+        for r in records
+    )
+    previous = next((row["data"] for row in records if row["revision"] == rev - 1), None)
+    changes = ("<p>Changed since prior revision: " + escape(", ".join(
+        key.replace("_", " ") for key in data if data[key] != previous.get(key)
+    ) or "No content changes") + ".</p>") if previous else ""
+    output.append(f"<section><h2>Revision history</h2>{changes}<ol>{entries}</ol></section>")
+    return "".join(output)
+
+
+def jira_controls(identifier, revision, csrf, attempts):
+    from .delivery import DeliveryError, jira_config_from_env
+
+    history = "".join(
+        f"<li>Story {escape(key)}: {escape(row['status'])} {escape(row.get('key') or '')}"
+        + (" · Review required after assessment change" if row.get("requires_review") else "")
+        + "</li>" for key, row in attempts.items()
+    )
+    body = f"<section><h2>Jira Cloud handoff</h2><ul>{history}</ul>"
+    try:
+        config = jira_config_from_env()
+    except DeliveryError as exc:
+        return body + f"<p>{escape(str(exc))}</p></section>"
+    if not config:
+        return body + "<p>Direct Jira is disabled. Approved CSV export is available above.</p></section>"
+    for action, label in (("jira_preview", "Preview Jira payload"), ("jira_create", "Create Jira issue"),
+                          ("jira_reconcile", "Reconcile uncertain Jira outcome"),
+                          ("jira_batch", "Dispatch approved batch and retry definite failures")):
+        body += f'<details><summary>{label}</summary>' + form(
+            f"/assessments/{identifier}/{action}", csrf, label, [] if action == "jira_batch" else ["story*"], revision
+        ) + "</details>"
+    return body + "</section>"
+
+
+def settings(catalog, role, csrf, error=""):
+    result = ['<p><a href="/assessments">Assessments</a></p>']
+    if error:
+        result.append(f'<p role="alert" class="error">{escape(error)}</p>')
+    for kind in ("profile", "baseline"):
+        result.append(f"<section><h2>Saved {kind}s</h2><ul>")
+        for row in catalog.list(kind):
+            name = row["data"].get("name") or row["data"]["entity"]
+            result.append(f'<li>{escape(name)} · ID {row["id"]} · Version {row["version"]}</li>')
+        result.append("</ul>")
+        if role in ({"analyst"} if kind == "profile" else {"analyst", "product"}):
+            fields = (["record_id", "expected", "entity*", "product*", "owner*", "classification*",
+                       "business_model", "role", "partner", "profile"] if kind == "profile"
+                      else ["record_id", "expected", "name*", "product*", "owner*", "format:markdown|manual", "features", "document"])
+            result.append(form(f"/catalog/{kind}", csrf, f"Save {kind} version", fields))
+            if kind == "baseline":
+                pdf_fields = "".join(field(spec) for spec in fields if spec not in {"document", "format:markdown|manual"})
+                result.append(
+                    f'<form method="post" action="/catalog/baseline_pdf" enctype="multipart/form-data">'
+                    f'<input type="hidden" name="token" value="{csrf}">{pdf_fields}'
+                    '<label>PDF baseline<input type="file" accept=".pdf,application/pdf" name="pdf" required></label>'
+                    '<button>Save PDF baseline version</button></form>'
+                )
+        result.append("</section>")
+    return "".join(result)
+
+
+def pilot_page(pilot, role, csrf, error="", activity=None):
+    from .pilot import MEASURES
+
+    options = "|".join(MEASURES)
+    report = pilot.scorecard()
+    if activity is not None:
+        report["workspace_activity"] = activity
+    scorecard = escape(json.dumps(report, ensure_ascii=False, indent=2))
+    names = "".join(f"<dt>{escape(key)}</dt><dd>{escape(item['label'])}</dd>"
+                    for key, item in MEASURES.items())
+    add = form("/pilot", csrf, "Record measurement", [
+        "benchmark*", "segment*", f"metric:{options}", "issuer", "quality", "track", "blocker",
+        "numerator", "denominator", "manual_seconds", "assisted_seconds", "source_pages", "baseline_pages",
+    ]) if role in {"product", "compliance"} else ""
+    alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
+    return (f'<p><a href="/assessments">Assessments</a></p>{alert}'
+            f'<section><h2>Observed results</h2><pre>{scorecard}</pre></section>'
+            f'<section><h2>Record pilot metadata</h2>{add}<details>'
+            f'<summary>Measure definitions</summary><dl>{names}</dl></details></section>')
+
+
+def values(data):
+    return {key: entries[0] for key, entries in data.items()}

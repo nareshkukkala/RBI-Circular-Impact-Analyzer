@@ -1,3 +1,5 @@
+# Done means the story passed local acceptance. Review means external or representative evidence is open.
+# See backlog-acceptance.md for story evidence and release dependencies.
 # Readiness: CONCERNS. Tracker generation approved with these decisions open.
 # Before project setup: confirm the implementation stack and ReqAI boundary.
 # Before validating intake and review: confirm supported publisher URLs,
@@ -36,48 +38,48 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 11-29-2026 19:43
-last_updated: 11-29-2026 19:43
+last_updated: 11-30-2026 00:06
 project: RBI Circular Impact Analyzer
 project_key: NOKEY
 tracking_system: file-system
 story_location: _bmad-output/implementation-artifacts
 development_status:
-  epic-1: backlog
-  1-1-register-an-official-circular: backlog
-  1-2-upload-and-version-a-supplied-pdf: backlog
-  1-3-inspect-extracted-text-and-source-issues: backlog
+  epic-1: done
+  1-1-register-an-official-circular: review
+  1-2-upload-and-version-a-supplied-pdf: done
+  1-3-inspect-extracted-text-and-source-issues: review
   epic-1-retrospective: optional
 
-  epic-2: backlog
-  2-1-draft-atomic-obligations-with-citations: backlog
-  2-2-edit-and-disposition-extracted-clauses: backlog
-  2-3-resolve-document-relationships-and-dates: backlog
+  epic-2: done
+  2-1-draft-atomic-obligations-with-citations: review
+  2-2-edit-and-disposition-extracted-clauses: done
+  2-3-resolve-document-relationships-and-dates: done
   epic-2-retrospective: optional
 
-  epic-3: backlog
-  3-1-maintain-scoped-entity-and-product-profiles: backlog
-  3-2-pin-a-product-baseline-and-feature-inventory: backlog
-  3-3-propose-applicability-by-scope: backlog
-  3-4-map-obligations-and-classify-gaps: backlog
-  3-5-review-implementation-evidence-separately: backlog
+  epic-3: done
+  3-1-maintain-scoped-entity-and-product-profiles: done
+  3-2-pin-a-product-baseline-and-feature-inventory: done
+  3-3-propose-applicability-by-scope: done
+  3-4-map-obligations-and-classify-gaps: done
+  3-5-review-implementation-evidence-separately: done
   epic-3-retrospective: optional
 
-  epic-4: backlog
-  4-1-submit-and-assign-scoped-compliance-review: backlog
-  4-2-approve-or-return-a-compliance-scope: backlog
-  4-3-find-assessments-and-deadlines: backlog
-  4-4-compare-revisions-and-preserve-approval-history: backlog
+  epic-4: done
+  4-1-submit-and-assign-scoped-compliance-review: done
+  4-2-approve-or-return-a-compliance-scope: done
+  4-3-find-assessments-and-deadlines: done
+  4-4-compare-revisions-and-preserve-approval-history: review
   epic-4-retrospective: optional
 
-  epic-5: backlog
-  5-1-draft-and-edit-traceable-implementation-stories: backlog
-  5-2-approve-a-delivery-batch: backlog
-  5-3-export-an-approved-scoped-assessment-report: backlog
-  5-4-preview-and-export-jira-ready-csv: backlog
-  5-5-measure-pilot-outcomes-without-document-content: backlog
+  epic-5: done
+  5-1-draft-and-edit-traceable-implementation-stories: done
+  5-2-approve-a-delivery-batch: done
+  5-3-export-an-approved-scoped-assessment-report: done
+  5-4-preview-and-export-jira-ready-csv: done
+  5-5-measure-pilot-outcomes-without-document-content: review
   epic-5-retrospective: optional
 
-  epic-6: backlog
-  6-1-configure-and-preview-a-jira-cloud-handoff: backlog
-  6-2-create-and-reconcile-jira-issues-per-story: backlog
+  epic-6: done
+  6-1-configure-and-preview-a-jira-cloud-handoff: review
+  6-2-create-and-reconcile-jira-issues-per-story: review
   epic-6-retrospective: optional

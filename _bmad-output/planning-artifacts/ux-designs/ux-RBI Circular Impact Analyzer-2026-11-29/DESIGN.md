@@ -96,6 +96,8 @@ Use {rounded.sm} for anchors and date tags, {rounded.md} for inputs and evidence
 | Approval and revision comparison | Show scope, blockers and evidence confirmations above the action. Signatures show reviewer and timestamp |
 | Handoff row | Label CSV and gated Jira outcomes. An uncertain outcome names reconciliation as the next action |
 
+[Assessment register prototype](mockups/index.html)
+
 [Source review and approval mockup](mockups/review-workbench.html)
 
 ## Do's and Don'ts

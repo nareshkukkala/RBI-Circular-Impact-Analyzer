@@ -13,7 +13,7 @@ CSV is the planned MVP handoff. Direct Jira Cloud issue creation is a later, gat
 
 ## Project status
 
-The repository contains product planning artifacts and an interactive UX prototype. Application implementation is pending. To try the prototype, open the [review workbench](./_bmad-output/planning-artifacts/ux-designs/ux-RBI%20Circular%20Impact%20Analyzer-2026-11-29/mockups/review-workbench.html) in a browser. It uses a fictional circular to show how reviewers inspect a source excerpt and why a missing annexure can still block approval.
+The repository contains a local assessment application, product planning artifacts, and an interactive UX prototype. To try the prototype, open the [review workbench](./_bmad-output/planning-artifacts/ux-designs/ux-RBI%20Circular%20Impact%20Analyzer-2026-11-29/mockups/review-workbench.html) in a browser. It uses a fictional circular to show how reviewers inspect a source excerpt and why a missing annexure can still block approval.
 
 ## Project documents
 
@@ -24,3 +24,25 @@ The repository contains product planning artifacts and an interactive UX prototy
 | [Architecture](./_bmad-output/planning-artifacts/architecture/architecture-RBI%20Circular%20Impact%20Analyzer-2026-11-29/ARCHITECTURE-SPINE.md) | Record ownership, versioned evidence, approval boundaries, and Jira retry handling |
 | [Visual design](./_bmad-output/planning-artifacts/ux-designs/ux-RBI%20Circular%20Impact%20Analyzer-2026-11-29/DESIGN.md) and [experience specification](./_bmad-output/planning-artifacts/ux-designs/ux-RBI%20Circular%20Impact%20Analyzer-2026-11-29/EXPERIENCE.md) | UI patterns, workflows, and interaction states |
 | [Sprint tracker](./_bmad-output/implementation-artifacts/sprint-status.yaml) | Story status and open readiness decisions |
+
+## Run the local application
+
+Python 3.11 or later is sufficient for the first build.
+
+```sh
+python3 -m circular_app
+```
+
+Open the loopback address printed in the terminal. Sign in as `analyst` to register an official URL or upload a PDF. The register preserves the original file and its content hash. Uploads are labeled customer-supplied, with publisher verification marked unverified. Open a stored PDF and select **Extract PDF text**. Scans may require Poppler and Tesseract. On macOS install both with `brew install poppler tesseract`.
+
+Select **Open assessment workspace** to create a scoped assessment from a saved source version. Use **Profiles and baselines** to save versioned profiles, Markdown or PDF baselines, or manual feature inventories. Select the saved versions when creating an assessment, or paste a baseline directly. Generate extractive obligation candidates or add exact quotations manually. For optional local model proposals, set `RBI_MODEL_ENABLED=1` and `RBI_MODEL_NAME` for an installed Ollama model on loopback. Model candidates still require cited evidence and human review. Review applicability, dependencies, dates, gaps, and implementation evidence. Use the separate `compliance` and `product` credentials printed at launch for their review actions. A separate browser profile makes switching HTTP Basic credentials easier. Current approvals unlock the scoped report and Jira-ready CSV. The working report policy requires Compliance approval. Set `RBI_REPORT_PRODUCT_APPROVAL=1` to require Product approval as well. The default follows the current working policy while the PRD decision is open. A CSV mapping can be configured via the `RBI_CSV_MAPPING` JSON environment setting and checked with **Preview Jira-ready CSV**.
+
+Direct Jira is disabled by default. For a validated test destination, set `RBI_JIRA_ENABLED=1` and provide `RBI_JIRA_BASE_URL`, `RBI_JIRA_EMAIL`, `RBI_JIRA_API_TOKEN`, `RBI_JIRA_PROJECT`, and `RBI_JIRA_ISSUE_TYPE` in the server environment. Writes also require `RBI_WORKSPACE_URL`, the deployed HTTPS workspace origin used for evidence links. Product can preview one approved story and explicitly dispatch an individual story or the approved batch. If the destination requires custom fields, list them in `RBI_JIRA_REQUIRED_FIELDS` and map them to supported story fields with a JSON object in `RBI_JIRA_FIELD_MAPPING`, for example `{"customfield_123":"owner"}`. Uncertain outcomes must be reconciled before any retry. Configured live Jira behavior remains unverified.
+
+This build uses SQLite in one loopback workspace. Use **Pilot scorecard** to record de-identified benchmark observations. Actual pilot results, hosted tenant isolation and operational controls remain pending.
+
+For named accounts, start with `python3 -m circular_app --accounts /path/to/accounts.json`. Keep the file outside the repo with restricted file permissions. Each entry has a unique `name`, a `role` of `analyst`, `compliance`, `product`, or `audit`, a password of at least 12 characters, and `entities` as an array of exact entity names or `null` for workspace-wide access. Workspace-wide analysts provision assessments and catalogs. Scoped accounts can open only granted assessments and their source history. Audit accounts see approved revisions and their associated sources. Set `RBI_AUDIT_RETENTION_DAYS` to restrict the period visible to audit accounts. Database retention and purge remain deployment tasks.
+
+```sh
+python3 -m unittest discover -s tests
+```

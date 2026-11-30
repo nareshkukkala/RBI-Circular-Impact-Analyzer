@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assessment register | RBI Circular Impact Analyzer</title>
+<style>
+:root{color-scheme:light;--ink:#182340;--muted:#495670;--chrome:#1c2846;--line:#d6dbe7;--accent:#3b3a8f;--canvas:#f1f3f8;--focus:#5748c2;--paper:#fff;--warning:#814507;--warn-bg:#fff3d7;--proposal:#eeedfa;--success:#196240}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--canvas);font:14px/1.55 Inter,system-ui,sans-serif}
+a{color:var(--accent);text-underline-offset:3px}button,input,select{font:inherit}button,select{cursor:pointer}button{color:inherit}
+:focus-visible{outline:3px solid var(--focus);outline-offset:3px} [hidden]{display:none!important}
+header{background:var(--chrome);color:white}.header-inner{display:flex;align-items:center;justify-content:space-between;gap:16px;max-width:1320px;margin:auto;padding:16px clamp(18px,4vw,52px)}
+.brand{display:flex;align-items:center;gap:12px;font-weight:700}.mark{display:grid;place-items:center;width:34px;height:34px;border:1px solid #8e9aba;border-radius:7px;font:700 19px Georgia,serif}
+header small{color:#e0e4f3}main{max-width:1320px;margin:auto;padding:34px clamp(18px,4vw,52px) 52px}
+.hero{display:flex;align-items:end;justify-content:space-between;gap:16px;margin-bottom:24px}h1{margin:0 0 6px;font-size:clamp(29px,5vw,45px);letter-spacing:-.045em;line-height:1.1}p{margin:0}.muted{color:var(--muted)}
+.button{border:1px solid var(--line);border-radius:7px;background:white;padding:9px 14px;min-height:42px;font-weight:650}.primary{background:var(--accent);color:white;border-color:var(--accent)}
+.strip{display:grid;grid-template-columns:repeat(3,1fr);background:white;border:1px solid var(--line);border-radius:9px;margin-bottom:24px}.metric{padding:15px 20px}.metric+.metric{border-left:1px solid var(--line)}.metric strong{display:block;font-size:25px;line-height:1.2;font-variant-numeric:tabular-nums}.metric span{color:var(--muted)}
+.register{background:white;border:1px solid var(--line);border-radius:9px;overflow:hidden}.toolbar{padding:16px 20px 13px}.views{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}.views button{border:1px solid transparent;border-radius:6px;background:transparent;padding:8px 11px;min-height:40px;font-weight:650}.views button[aria-pressed=true]{background:var(--proposal);color:var(--accent);border-color:#d4d0ee}
+.filters{display:flex;align-items:end;gap:12px;flex-wrap:wrap}.field{display:grid;gap:4px;min-width:125px}.search{flex:1 1 260px}.field span{font-weight:650}.field input,.field select{width:100%;min-height:42px;padding:8px 10px;border:1px solid #a5aec2;border-radius:6px;background:white;color:var(--ink)}.clear{color:var(--accent)}
+#result-count{margin-top:12px;font-size:13px}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;text-align:left}th{background:#f7f8fc;font-size:13px;color:var(--muted)}td,th{padding:13px 16px;border-top:1px solid var(--line);vertical-align:top}td:first-child,th:first-child{padding-left:20px}td:last-child,th:last-child{padding-right:20px}td strong{font-weight:700}.sub{display:block;color:var(--muted);font-size:13px;margin-top:3px}.pill{display:inline-block;padding:3px 8px;border-radius:5px;font-size:12px;font-weight:700;white-space:nowrap;background:var(--proposal);color:var(--accent)}.pill.blocked{background:var(--warn-bg);color:var(--warning)}.pill.approved{background:#e5f4eb;color:var(--success)}.kind{font-size:12px;color:var(--muted);display:block}.empty{padding:24px 20px;border-top:1px solid var(--line)}
+dialog{width:min(500px,calc(100% - 32px));border:1px solid var(--line);border-radius:12px;padding:24px;color:var(--ink)}dialog::backdrop{background:#18234090}dialog h2{margin:0 0 8px}dialog form{display:grid;gap:14px;margin-top:16px}.actions{display:flex;gap:8px;justify-content:end;flex-wrap:wrap}
+@media(max-width:730px){.hero{align-items:start;flex-direction:column}.metric{padding:11px}.metric strong{font-size:21px}.metric span{font-size:12px}thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}table,tbody,tr,td{display:block}tr{padding:12px 16px;border-top:1px solid var(--line)}td,td:first-child,td:last-child{padding:5px 0;border:0}td[data-label]::before{content:attr(data-label);display:block;font-size:12px;color:var(--muted);font-weight:650}}
+</style>
+</head>
+<body>
+<header><div class="header-inner"><div class="brand"><span class="mark" aria-hidden="true">§</span>RBI Circular Impact Analyzer</div><small>Fictional demo data</small></div></header>
+<main>
+<div class="hero"><div><h1>Assessment register</h1><p class="muted">Review circulars, track scoped decisions, and prepare approved work for delivery.</p></div><button type="button" class="button primary" id="new-assessment">New assessment</button></div>
+<div class="strip" aria-label="Workspace summary">
+<div class="metric"><strong id="assigned-count">2</strong><span>Assigned to me</span></div>
+<div class="metric"><strong id="blocked-count">1</strong><span>Blocked scopes</span></div>
+<div class="metric"><strong id="pending-count">1</strong><span>Pending CSV handoffs</span></div>
+</div>
+<section class="register" aria-label="Assessment queue">
+<div class="toolbar">
+<div class="views" role="group" aria-label="Work queue"><button type="button" aria-pressed="true" data-view="all">All assessments</button><button type="button" aria-pressed="false" data-view="mine">Assigned to me</button><button type="button" aria-pressed="false" data-view="blocked">Blocked</button></div>
+<form class="filters" id="filters">
+<label class="field search"><span>Search assessments</span><input id="query" type="search" placeholder="Title, reference, entity or owner"></label>
+<label class="field"><span>Issuer</span><select id="issuer"><option value="">All issuers</option><option>RBI</option><option>NPCI</option></select></label>
+<label class="field"><span>State</span><select id="state"><option value="">All states</option><option>Draft</option><option>In Compliance review</option><option>Product approved</option></select></label>
+<button class="button clear" type="reset">Clear filters</button>
+</form>
+<p id="result-count" class="muted" role="status"></p>
+</div>
+<div class="table-wrap"><table aria-label="Assessments">
+<thead><tr><th scope="col">Circular</th><th scope="col">Entity and product</th><th scope="col">Owner</th><th scope="col">Review and handoff</th><th scope="col">Deadline</th></tr></thead>
+<tbody id="rows"></tbody>
+</table></div>
+<p id="empty" class="empty" hidden>No assessments match these filters. Clear filters or try a different search.</p>
+</section>
+</main>
+<dialog id="draft-dialog" aria-labelledby="draft-title">
+<h2 id="draft-title">New assessment</h2>
+<p class="muted">Create a sample draft for this session. Import and evidence review use the linked fictional workbench.</p>
+<form id="draft-form">
+<label class="field"><span>Assessment title</span><input name="title" maxlength="100" required autofocus></label>
+<label class="field"><span>Issuer</span><select name="issuer"><option>RBI</option><option>NPCI</option></select></label>
+<label class="field"><span>Entity and product</span><input name="scope" maxlength="100" required></label>
+<div class="actions"><button class="button" type="button" id="cancel-draft">Cancel</button><button class="button primary" type="submit">Create sample draft</button></div>
+</form>
+</dialog>
+<script>
+const items = [
+  {title:'Recipient name on payment confirmation',issuer:'NPCI',ref:'DEMO-UPI-01',scope:'Payments entity / UPI',owner:'Priya',state:'In Compliance review',note:'Blocked: Annexure B missing',deadline:'1 Apr 2027',kind:'Scheme date',blocked:true,mine:true,href:'review-workbench.html'},
+  {title:'Loan disclosure evidence review',issuer:'RBI',ref:'DEMO-NBFC-01',scope:'Lending entity / Consumer lending',owner:'Ananya',state:'Product approved',note:'CSV handoff pending',deadline:'19 Mar 2027',kind:'Internal target',pending:true},
+  {title:'UPI participant role review',issuer:'NPCI',ref:'DEMO-UPI-02',scope:'Payments entity / UPI',owner:'Priya',state:'Draft',note:'Profile facts need review',deadline:'Date unknown',kind:'Trigger unavailable',mine:true}
+];
+const find = (selector) => document.querySelector(selector);
+const query = find('#query');
+const issuer = find('#issuer');
+const state = find('#state');
+const rows = find('#rows');
+const views = Array.from(document.querySelectorAll('[data-view]'));
+let view = 'all';
+function subtext(text, className = 'sub') {
+  const span = document.createElement('span');
+  span.className = className;
+  span.textContent = text;
+  return span;
+}
+function appendCell(row, label, ...content) {
+  const cell = row.insertCell();
+  cell.dataset.label = label;
+  cell.append(...content);
+}
+function render() {
+  const term = query.value.trim().toLowerCase();
+  const visible = items.filter((item) =>
+    (view === 'all' || (view === 'mine' ? item.mine : item.blocked)) &&
+    (!issuer.value || issuer.value === item.issuer) &&
+    (!state.value || state.value === item.state) &&
+    [item.title, item.ref, item.scope, item.owner, item.issuer].some((value) => value.toLowerCase().includes(term)));
+  rows.replaceChildren();
+  for (const item of visible) {
+    const row = rows.insertRow();
+    const title = document.createElement(item.href ? 'a' : 'strong');
+    title.textContent = item.title;
+    if (item.href) title.href = item.href;
+    appendCell(row, 'Circular', title, subtext(item.issuer + ' / ' + item.ref));
+    appendCell(row, 'Entity and product', item.scope);
+    appendCell(row, 'Owner', item.owner);
+    const pill = item.blocked ? 'pill blocked' : item.pending ? 'pill approved' : 'pill';
+    appendCell(row, 'Review and handoff', subtext(item.state, pill), subtext(item.note));
+    appendCell(row, 'Deadline', item.deadline, subtext(item.kind, 'kind'));
+  }
+  find('#empty').hidden = visible.length > 0;
+  find('#result-count').textContent = visible.length + (visible.length === 1 ? ' assessment' : ' assessments');
+  find('#assigned-count').textContent = items.filter((item) => item.mine).length;
+  find('#blocked-count').textContent = items.filter((item) => item.blocked).length;
+  find('#pending-count').textContent = items.filter((item) => item.pending).length;
+}
+function selectView(button) {
+  view = button.dataset.view;
+  for (const candidate of views) candidate.setAttribute('aria-pressed', String(candidate === button));
+}
+for (const button of views) button.addEventListener('click', () => { selectView(button); render(); });
+for (const field of [query, issuer, state]) field.addEventListener('input', render);
+find('#filters').addEventListener('submit', (event) => event.preventDefault());
+find('#filters').addEventListener('reset', () => requestAnimationFrame(() => { selectView(views[0]); render(); }));
+const dialog = find('#draft-dialog');
+const draftForm = find('#draft-form');
+find('#new-assessment').addEventListener('click', () => { draftForm.reset(); dialog.showModal(); });
+find('#cancel-draft').addEventListener('click', () => dialog.close());
+draftForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const fields = new FormData(draftForm);
+  const title = String(fields.get('title')).trim();
+  const scope = String(fields.get('scope')).trim();
+  if (!title || !scope) {
+    const input = draftForm.elements.namedItem(title ? 'scope' : 'title');
+    input.value = '';
+    input.reportValidity();
+    return;
+  }
+  items.unshift({title,scope,issuer:fields.get('issuer'),ref:'LOCAL-DRAFT-' + (items.length - 2),owner:'Priya',
+    state:'Draft',note:'Source pending',deadline:'Date unknown',kind:'Source pending',mine:true});
+  find('#filters').reset();
+  dialog.close();
+});
+render();
+</script>
+</body>
+</html>

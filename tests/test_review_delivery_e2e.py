@@ -1,0 +1,327 @@
+"""Exercise assessment and delivery gates through the authenticated WSGI application."""
+
+from base64 import b64encode
+import csv
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode, urlsplit
+from wsgiref.util import setup_testing_defaults
+from wsgiref.validate import validator
+
+from circular_app.__main__ import application
+from circular_app.access import Account
+from circular_app.sources import Store
+
+
+class ReviewDeliveryE2ETests(unittest.TestCase):
+    password = "fixture-password"
+    quote = "Payment providers must retain the reference."
+    url = "https://www.npci.org.in/circular"
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.env_patch = patch.dict("os.environ", {
+            "RBI_CSV_MAPPING": "", "RBI_WORKSPACE_URL": "",
+            "RBI_REPORT_PRODUCT_APPROVAL": "0", "RBI_JIRA_ENABLED": "0",
+        })
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+        self.store = Store(Path(directory.name) / "workspace.sqlite3")
+        accounts = [
+            self.account("Asha", "analyst"),
+            self.account("Ravi", "compliance", "Payments"),
+            self.account("Nita", "compliance", "Payments"),
+            self.account("Dev", "product", "Payments"),
+            self.account("Mira", "audit", "Payments"),
+            self.account("Other", "audit", "Other"),
+        ]
+        raw = (
+            f"<h1>NPCI fixture</h1><p>{self.quote}</p>"
+            "<p>The publication provides operational context for verification review "
+            "retention reporting owners dates evidence approvals and product controls.</p>"
+        ).encode()
+        self.app = validator(application(
+            self.store, self.password, lambda url: (url, "text/html", raw),
+            named_accounts=accounts,
+        ))
+        _, _, home = self.request("Asha", "/")
+        self.token = re.search(rb'name="token" value="([^"]+)"', home)[1].decode()
+        status, headers, _ = self.request("Asha", "/sources", {"url": self.url, "token": self.token})
+        self.assertEqual((status, headers["Location"]), (303, "/sources/1"))
+        status, headers, _ = self.request("Asha", "/assessments", {
+            "token": self.token, "source_id": "1", "entity": "Payments",
+            "product": "UPI", "classification": "Payment provider",
+            "owner": "Asha", "baseline": "Store the reference.", "profile": "Payment provider",
+        })
+        self.assertEqual((status, headers["Location"]), (303, "/assessments/1"))
+        self.revision = 1
+        self.assessment_id = 1
+
+    def account(self, name, role, *entities):
+        return Account(name, role, self.password, frozenset(entities) if entities else None)
+
+    def request(self, user, url, fields=None):
+        target = urlsplit(url)
+        env = {}
+        setup_testing_defaults(env)
+        body = urlencode(fields or {}).encode()
+        env.update(
+            PATH_INFO=target.path, QUERY_STRING=target.query,
+            REQUEST_METHOD="POST" if fields is not None else "GET",
+            CONTENT_LENGTH=str(len(body)), CONTENT_TYPE="application/x-www-form-urlencoded",
+            HTTP_AUTHORIZATION="Basic " + b64encode(f"{user}:{self.password}".encode()).decode(),
+        )
+        env["wsgi.input"] = BytesIO(body)
+        response = {}
+
+        def start(status, headers):
+            response.update(status=int(status.split()[0]), headers=dict(headers))
+            return lambda _: None
+
+        iterable = self.app(env, start)
+        try:
+            body = b"".join(iterable)
+        finally:
+            iterable.close()
+        return response["status"], response["headers"], body
+
+    def action(self, user, operation, expected=303, **fields):
+        status, headers, body = self.request(user, f"/assessments/{self.assessment_id}/{operation}", {
+            "token": self.token, "revision": str(self.revision), **fields,
+        })
+        self.assertEqual(status, expected, body.decode(errors="replace"))
+        if expected == 303 or (expected == 200 and operation.startswith("export_")):
+            self.revision += 1
+        return headers, body
+
+    def approve_scope(self):
+        self.action("Asha", "obligation", quote=self.quote, action="Retain the reference")
+        self.action("Ravi", "disposition", target="1", decision="Confirmed",
+                    applicability="Applicable", reason="Exact citation and scoped role reviewed.")
+        self.action("Asha", "gap", obligation="1", feature="Reference storage", owner="Payments",
+                    reason="Baseline includes storage.", next_action="Test reference storage.",
+                    excerpt="Store the reference.", classification="Covered in baseline", blocking="no")
+        self.action("Asha", "submit", reviewer="Ravi")
+        _, refused = self.action("Nita", "compliance", expected=422,
+                                  decision="approve", date_disposition="No scoped deadline in fixture.", reason="Attempt by unassigned reviewer.")
+        self.assertIn(b"assigned to a different reviewer", refused)
+        self.action("Ravi", "compliance", decision="approve", date_disposition="No scoped deadline in fixture.", reason="Scope reviewed.")
+
+    def test_annexure_candidate_appears_with_quote_owner_and_blocking_status(self):
+        second_url = "https://www.npci.org.in/annexure-fixture"
+        source_id, _ = self.store.save(second_url, second_url, "NPCI", "text/html",
+                                       b"<p>Refer to Annexure C for the reporting fields.</p>")
+        status, headers, _ = self.request("Asha", "/assessments", {
+            "token": self.token, "source_id": str(source_id), "entity": "Payments",
+            "product": "Other UPI", "classification": "Payment provider",
+            "owner": "Asha", "baseline": "Store the reference.",
+        })
+        self.assertEqual((status, headers["Location"]), (303, "/assessments/2"))
+        _, _, detail = self.request("Asha", "/assessments/2")
+        self.assertIn(b"Annexure C", detail)
+        self.assertIn(b"Not located in extracted text", detail)
+        self.assertIn(b"Refer to Annexure C for the reporting fields.", detail)
+        self.assertIn(b"owner: Compliance; status: unresolved", detail)
+        _, _, source = self.request("Asha", f"/sources/{source_id}")
+        self.assertIn(b"Download original publication", source)
+        self.assertIn(b"Not located in extracted text", source)
+
+    def test_source_status_limitation_blocks_compliance_route(self):
+        with self.store.connect() as db:
+            db.execute("UPDATE source SET parse_status = ? WHERE id = 1", ("Needs manual inspection",))
+        status, headers, _ = self.request("Asha", "/assessments", {
+            "token": self.token, "source_id": "1", "entity": "Payments",
+            "product": "Manual review product", "classification": "Payment provider",
+            "owner": "Asha", "baseline": "Store the reference.",
+        })
+        self.assertEqual((status, headers["Location"]), (303, "/assessments/2"))
+        self.assessment_id, self.revision = 2, 1
+        self.action("Asha", "obligation", quote=self.quote, action="Retain the reference")
+        self.action("Ravi", "disposition", target="1", decision="Confirmed",
+                    applicability="Applicable", reason="Exact citation reviewed.")
+        self.action("Asha", "dependency", target="1", kind="Source coverage",
+                    reason="Assign coverage review.", information_owner="Asha", blocking="yes")
+        self.action("Asha", "submit", reviewer="Ravi")
+        _, blocked = self.action("Ravi", "compliance", expected=422,
+                                 decision="approve", date_disposition="No scoped deadline.",
+                                 reason="Attempt while source limitation remains.")
+        self.assertIn(b"Unresolved material source dependency", blocked)
+
+    def test_grouped_gaps_remain_traceable_in_csv_route(self):
+        self.action("Asha", "obligation", quote=self.quote, action="Retain the reference")
+        self.action("Asha", "obligation", quote=self.quote, action="Validate the reference")
+        for target in ("1", "2"):
+            self.action("Ravi", "disposition", target=target, decision="Confirmed",
+                        applicability="Applicable", reason="Exact citation reviewed.")
+        for obligation, feature in (("1", "Reference storage"), ("2", "Reference validation")):
+            self.action("Asha", "gap", obligation=obligation, feature=feature, owner="Payments",
+                        reason="Baseline includes it.", next_action="Test it.",
+                        excerpt="Store the reference.", classification="Covered in baseline", blocking="no")
+        self.action("Asha", "submit", reviewer="Ravi")
+        self.action("Ravi", "compliance", decision="approve", date_disposition="No scoped deadline.",
+                    reason="Scope reviewed.")
+        for gap_id, title in (("1", "Store reference"), ("2", "Validate reference")):
+            self.action("Dev", "story", gap_id=gap_id, title=title, description="Exercise copy path",
+                        acceptance_criteria="Given a reference\nThen handle it", owner="Payments",
+                        verification_method="Regression test", date_reason="No external deadline")
+        self.action("Dev", "group", target="1", second="2", title="Handle references")
+        self.action("Dev", "story", target="3", gap_id="1", title="Handle references",
+                    description="Exercise copy path", acceptance_criteria="Given a reference\nThen handle it",
+                    owner="Payments", verification_method="Regression test", date_reason="No external deadline")
+        self.action("Dev", "product_submit")
+        self.action("Dev", "product", reason="Ready to implement.")
+        _, payload = self.action("Dev", "export_csv", expected=200)
+        row = next(csv.DictReader(StringIO(payload.decode())))
+        self.assertIn("#gap-1", row["Gap"])
+        self.assertIn("#gap-2", row["Gap"])
+
+    def test_named_reviews_gate_report_and_csv_and_preserve_approved_history(self):
+        self.assertEqual(self.request("Mira", "/assessments/1")[0], 404)
+        self.action("Dev", "export_csv", expected=422)
+        self.action("Ravi", "export_report", expected=422)
+        self.approve_scope()
+        criteria = "Given the reference exists,\nThen retain it."
+        story = {
+            "gap_id": "1", "title": "=Logical summary", "description": "Store the reference",
+            "acceptance_criteria": criteria, "owner": "Payments",
+            "verification_method": "Regression test", "date_reason": "No external deadline",
+        }
+        self.action("Dev", "story", **story)
+
+        headers, report = self.action("Ravi", "export_report", expected=200)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        report = json.loads(report)
+        self.assertEqual(report["exported_by"], "Ravi")
+        self.assertEqual(report["compliance"]["actor"], "Ravi")
+        self.assertEqual(report["stories"], [])
+        self.assertNotIn("source_text", report)
+
+        self.action("Dev", "preview_csv", expected=422)
+        self.action("Dev", "product_submit")
+        self.action("Dev", "product", reason="Ready to implement.")
+        approved_revision = self.revision
+        with patch.dict("os.environ", {"RBI_CSV_MAPPING": '{"title":"Summary"}'}):
+            _, invalid_mapping = self.action("Dev", "preview_csv", expected=422)
+            self.assertIn(b"CSV mapping requires story ID", invalid_mapping)
+            self.action("Dev", "export_csv", expected=422)
+        _, disabled_jira = self.action("Dev", "jira_create", expected=422, story="1")
+        self.assertIn(b"Direct Jira is disabled", disabled_jira)
+        _, preview = self.action("Dev", "preview_csv", expected=200)
+        self.assertIn(b"Acceptance Criteria", preview)
+        self.assertIn(b"Given the reference exists,", preview)
+
+        headers, payload = self.action("Dev", "export_csv", expected=200)
+        self.assertTrue(headers["Content-Type"].startswith("text/csv"))
+        rows = list(csv.DictReader(StringIO(payload.decode())))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["Story ID"], "1-1")
+        self.assertEqual(rows[0]["Summary"], "'=Logical summary")
+        self.assertEqual(rows[0]["Acceptance Criteria"], criteria)
+        self.assertEqual(rows[0]["Status"], "Product approved")
+        self.assertIn(f"?revision={approved_revision}#gap-1", rows[0]["Gap"])
+
+        _, report = self.action("Dev", "export_report", expected=200)
+        report = json.loads(report)
+        self.assertEqual(report["product_approval"]["actor"], "Dev")
+        self.assertEqual(len(report["stories"]), 1)
+
+        old, _, snapshot = self.request("Mira", f"/assessments/1?revision={approved_revision}")
+        self.assertEqual(old, 200)
+        self.assertIn(b"Product approved", snapshot)
+        self.action("Dev", "story", target="1", **{**story, "title": "Revised work"})
+        self.action("Dev", "export_csv", expected=422)
+        _, _, historical = self.request("Mira", f"/assessments/1?revision={approved_revision}")
+        self.assertIn(b"Product approved", historical)
+        self.assertNotIn(b"Revised work", historical)
+        self.assertEqual(self.request("Other", f"/assessments/1?revision={approved_revision}")[0], 404)
+        self.assertEqual(self.request("Other", "/sources/1/original")[0], 404)
+        self.assertEqual(self.request("Mira", "/sources/1/original")[0], 200)
+
+    def test_enabled_jira_route_previews_and_persists_outcome(self):
+        from circular_app.delivery import JiraConfig, JiraOutcome
+
+        self.approve_scope()
+        self.action("Dev", "story", gap_id="1", title="Route story", description="Exercise the route",
+                    acceptance_criteria="Given the route\nThen persist the outcome", owner="Payments",
+                    verification_method="Route test", date_reason="No external deadline")
+        self.action("Dev", "product_submit")
+        self.action("Dev", "product", reason="Ready for the configured destination.")
+        config = JiraConfig("https://example.atlassian.net", "dev@example.com", "fixture-secret", "PROJ", "Story")
+
+        class FakeClient:
+            def __init__(self):
+                self.config = config
+
+            def preview(self, story, _marker):
+                return {"fields": {"summary": story["title"]}}
+
+            def create(self, _story, _marker):
+                return JiraOutcome("created", key="PROJ-1", url="https://example.atlassian.net/browse/PROJ-1")
+
+        with patch.dict("os.environ", {
+            "RBI_JIRA_ENABLED": "1", "RBI_JIRA_BASE_URL": config.base_url,
+            "RBI_JIRA_EMAIL": config.email, "RBI_JIRA_API_TOKEN": config.api_token,
+            "RBI_JIRA_PROJECT": config.project, "RBI_JIRA_ISSUE_TYPE": config.issue_type,
+            "RBI_WORKSPACE_URL": "https://workspace.example",
+        }), patch("circular_app.delivery.JiraClient", return_value=FakeClient()):
+            status, _, preview = self.request("Dev", "/assessments/1/jira_preview", {
+                "token": self.token, "revision": str(self.revision), "story": "1",
+            })
+            self.assertEqual(status, 200)
+            self.assertIn(b"Jira payload preview", preview)
+            status, headers, _ = self.request("Dev", "/assessments/1/jira_create", {
+                "token": self.token, "revision": str(self.revision), "story": "1",
+            })
+            self.assertEqual((status, headers["Location"]), (303, "/assessments/1"))
+        with self.store.connect() as db:
+            row = db.execute(
+                "SELECT payload FROM assessment_revision WHERE assessment=1 ORDER BY revision DESC LIMIT 1"
+            ).fetchone()
+        self.assertEqual(json.loads(row["payload"])["jira"]["1"]["status"], "created")
+
+    def test_audit_retention_is_enforced_at_http_boundary(self):
+        self.approve_scope()
+        with self.store.connect() as db:
+            db.execute("UPDATE assessment_revision SET created='2000-01-01 00:00:00' "
+                       "WHERE assessment=1 AND revision < ?", (self.revision,))
+        accounts = [
+            self.account("Asha", "analyst"), self.account("Ravi", "compliance", "Payments"),
+            self.account("Nita", "compliance", "Payments"), self.account("Dev", "product", "Payments"),
+            self.account("Mira", "audit", "Payments"), self.account("Other", "audit", "Other"),
+        ]
+        with patch.dict("os.environ", {"RBI_AUDIT_RETENTION_DAYS": "30"}):
+            self.app = validator(application(self.store, self.password, named_accounts=accounts))
+            self.assertEqual(self.request("Mira", "/assessments/1?revision=1")[0], 404)
+            self.assertEqual(self.request("Mira", f"/assessments/1?revision={self.revision}")[0], 200)
+
+    def test_review_blocker_stops_assigned_compliance_approval(self):
+        self.action("Asha", "obligation", quote=self.quote, action="Retain the reference")
+        self.action("Ravi", "disposition", target="1", decision="Confirmed",
+                    applicability="Applicable", reason="Exact citation reviewed.")
+        self.action("Asha", "dependency", kind="Annexure", reason="Annexure not available.", blocking="yes")
+        _, unassigned = self.action("Asha", "submit", expected=422, reviewer="Ravi")
+        self.assertIn(b"Assign an owner", unassigned)
+        self.action("Asha", "dependency", target="1", kind="Annexure",
+                    reason="Annexure not available.", blocking="yes", information_owner="Asha")
+        self.action("Asha", "submit", reviewer="Ravi")
+        _, refused = self.action("Ravi", "compliance", expected=422,
+                                  decision="approve", date_disposition="No scoped deadline in fixture.", reason="Attempt with missing annexure.")
+        self.assertIn(b"Unresolved material source dependency", refused)
+
+        status, headers, _ = self.request("Asha", "/assessments", {
+            "token": self.token, "source_id": "1", "entity": "Payments",
+            "product": "Separate payment product", "classification": "Payment provider",
+            "owner": "Asha", "baseline": "Store the reference.", "profile": "Payment provider",
+        })
+        self.assertEqual((status, headers["Location"]), (303, "/assessments/2"))
+        self.assessment_id, self.revision = 2, 1
+        self.approve_scope()
+        _, _, separate = self.request("Mira", "/assessments/2")
+        self.assertIn(b"Compliance approved", separate)
+        self.assertEqual(self.request("Mira", "/assessments/1")[0], 404)
