@@ -243,6 +243,16 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
         self.assertEqual(self.request("Other", "/sources/1/original")[0], 404)
         self.assertEqual(self.request("Mira", "/sources/1/original")[0], 200)
 
+    def test_audit_user_is_read_only_after_compliance_approval(self):
+        self.approve_scope()
+        self.assertEqual(self.request("Mira", "/assessments")[0], 200)
+        status, _, _ = self.request("Mira", f"/assessments/{self.assessment_id}/obligation", {
+            "token": self.token, "revision": str(self.revision),
+            "quote": self.quote, "action": "Attempted audit mutation",
+        })
+        self.assertEqual(status, 403)
+        self.assertEqual(self.request("Mira", "/catalog")[0], 404)
+
     def test_enabled_jira_route_previews_and_persists_outcome(self):
         from circular_app.delivery import JiraConfig, JiraOutcome
 
