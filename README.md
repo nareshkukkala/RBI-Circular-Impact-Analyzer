@@ -27,7 +27,8 @@ The repository contains a local assessment application, product planning artifac
 
 ## Run the local application
 
-Python 3.11 or later is sufficient for the first build.
+The packaged runtime supports CPython 3.10 through 3.13 (`>=3.10,<3.14`).
+The repository validation runtime is recorded in [`runtime.txt`](./runtime.txt).
 
 ```sh
 python3 -m circular_app
@@ -46,6 +47,32 @@ For named accounts, start with `python3 -m circular_app --accounts /path/to/acco
 ## Production WSGI runtime
 
 The development command above uses Python's `wsgiref` server for local work only; do not expose it as a production edge. Run a supported WSGI server against `circular_app.wsgi:app` with these required environment variables:
+
+### Clean installation and package build
+
+Use a supported CPython environment and install the checked-in build and production inputs before installing the local package. Both lock files are hash-enforced; a changed or missing artifact hash must fail the installation.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python --version  # must be CPython 3.10, 3.11, 3.12, or 3.13
+python -m pip install --require-hashes -r requirements-build.lock
+python -m pip install --require-hashes -r requirements-prod.lock
+python -m pip install --no-deps --no-build-isolation .
+python -m pip wheel --no-deps --no-build-isolation . --wheel-dir dist
+```
+
+The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs exactly Gunicorn 27.0.1 from its published universal wheel; do not add runtime dependencies without pinning and hashing them.
+
+### WSGI validation
+
+With valid production variables set, check the packaged callable without serving traffic:
+
+```sh
+gunicorn --check-config circular_app.wsgi:app
+```
+
+The same callable is used to run the production server:
 
 ```sh
 export RBI_DATA_DIR=/srv/rbi-circular-impact-analyzer

@@ -32,3 +32,6 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-1-record-the-production-platform-contract.md`
   summary: Define final telemetry thresholds, alert routing, escalation, and runbook links.
   evidence: Story 1.1 records safe telemetry fields and operational ownership; measurable monitoring behavior belongs to Epic 4 and the Epic 6 release gate.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-2-package-and-pin-the-production-runtime.md`
+  summary: Verify fresh package-index downloads and release artifact availability from the production lock in a release environment.
+  evidence: The runtime lock is hash-enforced and the documented install command performs the check; live download verification is intentionally deferred to Story 1.4 so the unit suite remains offline and deterministic.
