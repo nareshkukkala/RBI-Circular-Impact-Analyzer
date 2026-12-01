@@ -47,3 +47,12 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-3-deploy-an-isolated-staging-environment.md`
   summary: Add release-time secret-scanning and live boundary validation for arbitrary secret literals and provider-owned resources.
   evidence: Offline validation rejects known secret markers and enforces structural references, but cannot prove that an arbitrary high-entropy literal or a certificate/hosted-zone ARN belongs to staging without the live account and security tooling.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-4-verify-releases-and-recover-through-rollback.md`
+  summary: Authenticate rollback-pair provenance against a trusted release-history or signed evidence store.
+  evidence: The offline validator proves the external parameter-file digest, immutable image format, account/region alignment, and non-execution contract, but cannot prove that an operator-supplied pair and digest were approved without a trusted provider-backed evidence source.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-4-verify-releases-and-recover-through-rollback.md`
+  summary: Execute a live staging rollback rehearsal with provider change-set inspection and probe/auth/audit/representative-flow evidence.
+  evidence: The story adds the non-executing validator, change-set rejection procedure, and checked-in synthetic contracts; live AWS credentials, data, and staging traffic are intentionally unavailable in this workspace and remain release-owner evidence.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-4-verify-releases-and-recover-through-rollback.md`
+  summary: Add release-time secret scanning for arbitrary high-entropy values in external rollback parameter documents.
+  evidence: The validator allowlists CloudFormation parameter names, requires scalar values, rejects newline injection, and rejects sensitive key names, but arbitrary secret literals still require a dedicated release security scanner and provider-side review.

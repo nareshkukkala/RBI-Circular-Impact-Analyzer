@@ -64,7 +64,30 @@ python -m pip wheel --no-deps --no-build-isolation . --wheel-dir dist
 
 The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs exactly Gunicorn 27.0.1 from its published universal wheel; do not add runtime dependencies without pinning and hashing them.
 
-The isolated staging CloudFormation boundary is documented in the [staging runbook](./deployment/staging/RUNBOOK.md). It is constrained to AWS `ap-south-1`, requires an immutable image digest and staging-only secret references, and must be reviewed with a change set before an authorized operator applies it.
+
+## Release verification
+
+The isolated staging CloudFormation boundary is documented in the [staging runbook](./deployment/staging/RUNBOOK.md) and is constrained to AWS `ap-south-1`, immutable image digests, and staging-only secret references.
+
+Pull requests and pushes to the protected `main` branch run the locked release gate in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml). The gate installs only the hashed build and production lock files, builds the package without dependency resolution, runs the full test suite, compiles application/deployment/script/test code, imports `circular_app.wsgi:app` from the built wheel, validates the staging manifest, and runs the security contract checks. It never pushes an image, deploys AWS resources, executes a change set, or prints secret values.
+
+Run the same deterministic release check locally after installing the locked inputs:
+
+```sh
+python3 scripts/verify_release.py
+```
+
+The command prints only `RELEASE_VERIFY_OK` or a safe failure code. A successful result is evidence that the artifact and deployment contracts are internally consistent; it is not live AWS deployment, probe, authorization, audit, or rollback evidence.
+
+## Rollback
+
+Use the [staging rollback runbook](./deployment/staging/ROLLBACK.md) when a staging release fails probes or representative synthetic checks. Rollback restores a retained previous `@sha256` image digest together with the exact previously approved non-secret configuration parameter file. Validate the external pair before creating a CloudFormation change set:
+
+```sh
+python3 scripts/verify_release.py --rollback-pair /secure/release-history/staging-previous-pair.json
+```
+
+The validator prepares evidence only; it cannot execute a change set. An authorized release owner must review and explicitly execute the change set after confirming that the database, bucket, and encryption key are preserved. Record safe commit, image, configuration, stack, probe, change-set, and correlation identifiers, and keep credentials, tokens, request bodies, and document content out of the evidence.
 
 ### WSGI validation
 

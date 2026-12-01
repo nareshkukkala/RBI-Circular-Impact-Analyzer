@@ -1,0 +1,85 @@
+name: release-verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify-python-${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13']
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-build.lock
+            requirements-prod.lock
+
+      - name: Install locked build and production inputs
+        run: |
+          python -m pip install --require-hashes -r requirements-build.lock
+          python -m pip install --require-hashes -r requirements-prod.lock
+          python -m pip install --no-deps --no-build-isolation .
+
+      - name: Verify dependency integrity
+        run: python -m pip check
+
+      - name: Run focused release contracts
+        run: python -m unittest tests.test_release tests.test_packaging tests.test_runtime tests.test_staging_deployment
+
+      - name: Run offline staging preflight
+        env:
+          RBI_DATA_DIR: ${{ runner.temp }}/rbi-staging-data
+          RBI_ACCOUNTS_FILE: ${{ runner.temp }}/rbi-staging-accounts.json
+          RBI_ENVIRONMENT: staging
+          RBI_STAGING_ACCOUNT_ID: '111122223333'
+          RBI_PRODUCTION_ACCOUNT_ID: '444455556666'
+          RBI_STAGING_ORIGIN: https://staging.example.test
+          RBI_PRODUCTION_ORIGIN: https://app.example.test
+          RBI_STAGING_APP_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-app
+          RBI_STAGING_ACCOUNTS_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-accounts
+          RBI_STAGING_DATABASE_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-db
+          RBI_STAGING_OIDC_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-oidc
+          RBI_STAGING_DEPLOY_APPROVAL: approved
+        run: |
+          install -d -m 700 "$RBI_DATA_DIR"
+          install -m 600 /dev/null "$RBI_ACCOUNTS_FILE"
+          python -m deployment.staging.validate
+
+      - name: Run release contract checks
+        run: python scripts/verify_release.py
+
+      - name: Run tests
+        run: python -m unittest discover -s tests
+
+      - name: Compile source
+        run: python -m compileall -q circular_app deployment scripts tests
+
+      - name: Check diff formatting
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            range="$BASE_SHA...$HEAD_SHA"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            range="$BEFORE_SHA...$HEAD_SHA"
+          else
+            range="$HEAD_SHA^...$HEAD_SHA"
+          fi
+          git diff --check "$range"
