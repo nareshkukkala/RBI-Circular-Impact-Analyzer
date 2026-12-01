@@ -1,0 +1,104 @@
+# Staging deployment runbook
+
+This runbook describes the controlled staging boundary for the RBI Circular Impact Analyzer. It is an operator procedure, not an authorization to create AWS resources. Run it only from the separate staging AWS account in `ap-south-1`; never substitute production account IDs, origins, certificates, buckets, queues, or secret ARNs.
+
+## Preflight
+
+- Confirm the AWS caller is the staging account and the region is `ap-south-1`:
+
+  ```sh
+  aws sts get-caller-identity --query Account --output text
+  aws configure get region
+  ```
+
+- Build the Story 1.2 image and pass its immutable ECR digest as `ArtifactImageUri`. Do not pass a mutable tag.
+- Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. Pass only their ARNs; never put secret values in this repository or a parameter file.
+- Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
+- Supply the approved worker command explicitly. This template has no worker default because the durable worker is delivered by Epic 4.
+
+## Validate and preview
+
+```sh
+export AWS_REGION=ap-south-1
+export STACK_NAME=rbi-analyzer-staging
+export TEMPLATE=deployment/staging/template.json
+aws cloudformation validate-template \
+  --template-body file://$TEMPLATE \
+  --region "$AWS_REGION"
+
+# Run the offline preflight after exporting the same staging-only values used by the change set.
+export RBI_DATA_DIR=/tmp/rbi-staging-preflight
+export RBI_ACCOUNTS_FILE=/tmp/rbi-staging-accounts.json
+install -d -m 700 "$RBI_DATA_DIR"
+install -m 600 /dev/null "$RBI_ACCOUNTS_FILE"
+export RBI_ENVIRONMENT=staging
+export RBI_STAGING_ACCOUNT_ID=111122223333
+export RBI_PRODUCTION_ACCOUNT_ID=444455556666
+export RBI_STAGING_ORIGIN=https://staging.example.test
+export RBI_PRODUCTION_ORIGIN=https://app.example.test
+export RBI_STAGING_APP_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-app
+export RBI_STAGING_ACCOUNTS_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-accounts
+export RBI_STAGING_DATABASE_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-db
+export RBI_STAGING_OIDC_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-oidc
+export RBI_STAGING_DEPLOY_APPROVAL=approved
+python3 -m deployment.staging.validate
+```
+
+Create a change set with placeholders replaced by staging values. Keep the parameter file outside the repository and do not include secret values:
+
+```sh
+aws cloudformation deploy \
+  --stack-name "$STACK_NAME" \
+  --template-file "$TEMPLATE" \
+  --region "$AWS_REGION" \
+  --capabilities CAPABILITY_IAM \
+  --no-execute-changeset \
+  --parameter-overrides \
+    ArtifactImageUri=ACCOUNT.dkr.ecr.ap-south-1.amazonaws.com/rbi-analyzer@sha256:IMAGE_DIGEST \
+    StagingDeploymentApproval=approved \
+    StagingEnvironmentMarker=staging \
+    StagingAccountId=STAGING_ACCOUNT_ID \
+    ProductionAccountId=PRODUCTION_ACCOUNT_ID \
+    StagingOrigin=https://staging.APPROVED_DOMAIN \
+    ProductionOrigin=https://APPROVED_PRODUCTION_DOMAIN \
+    StagingAppSecretArn=STAGING_APP_SECRET_ARN \
+    StagingAccountsSecretArn=STAGING_ACCOUNTS_SECRET_ARN \
+    StagingDatabaseSecretArn=STAGING_DATABASE_SECRET_ARN \
+    StagingOidcSecretArn=STAGING_OIDC_SECRET_ARN \
+    CertificateArn=STAGING_CERTIFICATE_ARN \
+    StagingHostedZoneId=STAGING_HOSTED_ZONE_ID \
+    WorkerCommand=APPROVED,WORKER,COMMAND
+```
+
+Review the change set for the staging account, `Environment=staging` tags, private service subnets, encrypted storage, separate web/worker services, and the HTTPS listener. Do not execute a change set that contains production resources or secret values.
+
+## Deploy and verify
+
+After the change set is approved, execute it through the normal release authority. Then verify the outputs and probes:
+
+```sh
+aws cloudformation execute-change-set --stack-name "$STACK_NAME" --change-set-name CHANGE_SET_NAME --region "$AWS_REGION"
+export STAGING_ORIGIN=https://staging.APPROVED_DOMAIN
+curl --fail --silent --show-error "$STAGING_ORIGIN/health/live"
+curl --fail --silent --show-error "$STAGING_ORIGIN/health/ready"
+```
+
+Expected probe responses are status `200`; readiness must become `503` with `{"status":"unavailable"}` when the database/schema dependency is unavailable. Confirm HTTP redirects to HTTPS, Gunicorn is not publicly reachable, Jira remains disabled, and logs contain only safe IDs, stages, durations, and outcomes.
+
+Run the environment-boundary checks before sign-off:
+
+- Staging tasks can read only the staging bucket, staging queue, staging database, and staging secrets.
+- The staging account differs from the production account and the staging origin differs from the production origin.
+- Synthetic fixtures are present; no customer or production document is loaded.
+- Cross-environment reads and writes are denied and the denial evidence contains no secret or document content.
+
+## Teardown
+
+For an authorized staging teardown, delete only the staging stack. The template retains the database snapshot, bucket, and encryption key for recovery review:
+
+```sh
+aws cloudformation delete-stack --stack-name "$STACK_NAME" --region "$AWS_REGION"
+aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME" --region "$AWS_REGION"
+```
+
+Record the stack ID, UTC timestamps, change-set ID, probe results, boundary-test results, and operator correlation ID. Never record credentials, token values, document text, or request bodies.

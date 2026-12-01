@@ -35,3 +35,15 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-2-package-and-pin-the-production-runtime.md`
   summary: Verify fresh package-index downloads and release artifact availability from the production lock in a release environment.
   evidence: The runtime lock is hash-enforced and the documented install command performs the check; live download verification is intentionally deferred to Story 1.4 so the unit suite remains offline and deterministic.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-deploy-an-isolated-staging-environment.md`
+  summary: Migrate the application data adapter and readiness path from per-task SQLite to the provisioned managed PostgreSQL service.
+  evidence: The current MVP runtime owns SQLite through `RuntimeConfig` and `Store`; the staging template provisions encrypted private PostgreSQL but deliberately keeps this migration in Epic 2 to avoid claiming shared transactional state before schema/migration work exists.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-deploy-an-isolated-staging-environment.md`
+  summary: Connect hosted Cognito/OIDC authentication and revocation behavior to the application and ALB.
+  evidence: The staging boundary provisions a staging-only Cognito user pool and secret reference, while identity-to-account mapping and hosted-session behavior are Epic 3 work; current WSGI auth remains named-account based.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-deploy-an-isolated-staging-environment.md`
+  summary: Execute the AWS change set and capture live certificate, hosted-zone, IAM, endpoint, probe, and cross-environment denial evidence.
+  evidence: This workspace has no AWS CLI credentials and the frozen story forbids applying infrastructure; the runbook and offline preflight are committed for an authorized operator and Story 1.4 release evidence.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-3-deploy-an-isolated-staging-environment.md`
+  summary: Add release-time secret-scanning and live boundary validation for arbitrary secret literals and provider-owned resources.
+  evidence: Offline validation rejects known secret markers and enforces structural references, but cannot prove that an arbitrary high-entropy literal or a certificate/hosted-zone ARN belongs to staging without the live account and security tooling.

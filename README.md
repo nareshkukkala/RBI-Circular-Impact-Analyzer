@@ -64,6 +64,8 @@ python -m pip wheel --no-deps --no-build-isolation . --wheel-dir dist
 
 The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs exactly Gunicorn 27.0.1 from its published universal wheel; do not add runtime dependencies without pinning and hashing them.
 
+The isolated staging CloudFormation boundary is documented in the [staging runbook](./deployment/staging/RUNBOOK.md). It is constrained to AWS `ap-south-1`, requires an immutable image digest and staging-only secret references, and must be reviewed with a change set before an authorized operator applies it.
+
 ### WSGI validation
 
 With valid production variables set, check the packaged callable without serving traffic:
