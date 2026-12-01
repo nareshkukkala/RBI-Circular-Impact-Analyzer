@@ -4,11 +4,11 @@ from contextlib import closing
 from dataclasses import dataclass
 
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
-    "retention_run", "retention_event",
+    "retention_run", "retention_event", "recovery_drill",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -21,6 +21,7 @@ REQUIRED_COLUMNS = {
     "artifact": {"id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at"},
     "retention_run": {"id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"},
     "retention_event": {"id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"},
+    "recovery_drill": {"id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx"},
@@ -29,6 +30,7 @@ REQUIRED_INDEXES = {
     "artifact": {"artifact_scope_idx", "artifact_pin_idx"},
     "retention_run": {"retention_run_workspace_idx"},
     "retention_event": {"retention_event_artifact_idx"},
+    "recovery_drill": {"recovery_drill_workspace_idx"},
 }
 
 
@@ -209,6 +211,31 @@ SQLITE_RETENTION_MIGRATION = Migration(
 POSTGRES_RETENTION_MIGRATION = _postgresize(SQLITE_RETENTION_MIGRATION)
 
 
+SQLITE_RECOVERY_MIGRATION = Migration(
+    4,
+    "workspace_recovery_drills",
+    (
+        """CREATE TABLE IF NOT EXISTS recovery_drill (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            backup_id TEXT NOT NULL,
+            operator_action TEXT NOT NULL,
+            started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed_at TEXT,
+            status TEXT NOT NULL CHECK (status IN ('running', 'succeeded', 'failed')),
+            rpo_seconds INTEGER CHECK (rpo_seconds IS NULL OR rpo_seconds >= 0),
+            rto_seconds INTEGER CHECK (rto_seconds IS NULL OR rto_seconds >= 0),
+            integrity INTEGER NOT NULL DEFAULT 0 CHECK (integrity IN (0, 1)),
+            failure_code TEXT
+        )""",
+        "CREATE INDEX IF NOT EXISTS recovery_drill_workspace_idx ON recovery_drill(workspace_key, started_at)",
+    ),
+)
+
+
+POSTGRES_RECOVERY_MIGRATION = _postgresize(SQLITE_RECOVERY_MIGRATION)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -239,17 +266,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_RETENTION_MIGRATION
+        return SQLITE_RECOVERY_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_RETENTION_MIGRATION
+        return POSTGRES_RECOVERY_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 
@@ -310,11 +337,15 @@ def _schema_status(connection, dialect):
                 indexes[table] = {row[0] for row in _execute(connection, "SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename=%s", (table,)).fetchall()}
         if "schema_migrations" not in tables:
             return 0, REQUIRED_TABLES
-        history = _execute(connection, "SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
+        history_rows = [tuple(row) for row in _execute(connection, "SELECT version, name FROM schema_migrations ORDER BY version").fetchall()]
+        history = history_rows[-1] if history_rows else None
         version = history[0] if history else 0
         missing = set(REQUIRED_TABLES - tables)
         missing.update(table for table, required in REQUIRED_COLUMNS.items() if table in tables and not required.issubset(columns.get(table, set())))
         missing.update(f"{table}.{index}" for table, required in REQUIRED_INDEXES.items() for index in required if index not in indexes.get(table, set()))
+        expected_history = [(item.version, item.name) for item in _dialect_migrations(dialect)]
+        if history_rows != expected_history:
+            missing.add("schema_migrations.history")
         if history and history[0] == CURRENT_SCHEMA_VERSION and history[1] != _dialect_migration(dialect).name:
             missing.add("schema_migrations.name")
         return version, missing

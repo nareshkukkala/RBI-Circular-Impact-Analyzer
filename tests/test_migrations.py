@@ -32,7 +32,7 @@ class MigrationTests(unittest.TestCase):
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 versions = [(row[0], row[1]) for row in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
             self.assertTrue(REQUIRED_TABLES.issubset(tables))
-            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events")])
+            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills")])
             self.assertTrue(store.schema_ready())
 
     def test_migration_retry_is_idempotent_and_legacy_rows_survive(self):
@@ -58,7 +58,7 @@ class MigrationTests(unittest.TestCase):
                 versions = db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
                 artifacts = db.execute("SELECT artifact_type, size FROM artifact ORDER BY artifact_type").fetchall()
             self.assertEqual((row["publisher"], row["digest"], row["raw"]), ("RBI", "d" * 64, b"raw"))
-            self.assertEqual(versions, 3)
+            self.assertEqual(versions, 4)
             self.assertEqual([(item["artifact_type"], item["size"]) for item in artifacts], [("source-original", 3), ("source-parsed", 4)])
             self.assertTrue(store.schema_ready())
 
@@ -127,6 +127,15 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(row["id"], source_id)
             self.assertEqual(row["raw"], b"<h1>Fixture</h1><p>Source evidence for migration.</p>")
             self.assertEqual(retention["status"], "completed")
+            legacy = json.loads(snapshot.read_text(encoding="utf-8"))
+            legacy["schema_version"] = CURRENT_SCHEMA_VERSION - 1
+            legacy["tables"].pop("recovery_drill")
+            legacy_snapshot = root / "legacy-transfer.json"
+            legacy_snapshot.write_text(json.dumps(legacy), encoding="utf-8")
+            legacy_snapshot.chmod(0o600)
+            legacy_target = Store(root / "legacy-target.sqlite3")
+            import_snapshot(legacy_snapshot, legacy_target.connect, "sqlite", legacy_target.artifact_store)
+            self.assertEqual(legacy_target.get(source_id)["digest"], source.get(source_id)["digest"])
             self.assertTrue(target.schema_ready())
 
     def test_transfer_rejects_destructive_path_and_conflicting_rows(self):

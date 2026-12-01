@@ -16,7 +16,7 @@ from ..artifacts import ArtifactScope, LocalArtifactStore, artifact_key
 
 TRANSFER_TABLES = (
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
-    "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event",
+    "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
 )
 TRANSFER_COLUMNS = {
     "source": ("id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
@@ -28,6 +28,7 @@ TRANSFER_COLUMNS = {
     "artifact": ("id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at", "object_bytes"),
     "retention_run": ("id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"),
     "retention_event": ("id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"),
+    "recovery_drill": ("id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"),
 }
 DB_COLUMNS = {table: columns[:-1] if table == "artifact" else columns for table, columns in TRANSFER_COLUMNS.items()}
 PRIMARY_KEYS = {
@@ -40,6 +41,7 @@ PRIMARY_KEYS = {
     "artifact": ("id",),
     "retention_run": ("id",),
     "retention_event": ("id",),
+    "recovery_drill": ("id",),
 }
 
 
@@ -119,7 +121,14 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
         snapshot = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError) as exc:
         raise MigrationError("transfer snapshot is invalid") from exc
-    if not isinstance(snapshot, dict) or snapshot.get("schema_version") != CURRENT_SCHEMA_VERSION:
+    if not isinstance(snapshot, dict):
+        raise MigrationError("transfer schema version is unsupported")
+    if snapshot.get("schema_version") == CURRENT_SCHEMA_VERSION - 1:
+        snapshot = dict(snapshot)
+        snapshot["schema_version"] = CURRENT_SCHEMA_VERSION
+        snapshot["tables"] = dict(snapshot.get("tables") or {})
+        snapshot["tables"].setdefault("recovery_drill", [])
+    elif snapshot.get("schema_version") != CURRENT_SCHEMA_VERSION:
         raise MigrationError("transfer schema version is unsupported")
     tables = snapshot.get("tables")
     if not isinstance(tables, dict) or set(tables) != set(TRANSFER_TABLES):
@@ -153,6 +162,8 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                 if any(not isinstance(column, str) or not column.replace("_", "").isalnum() for column in columns):
                     raise MigrationError("transfer column is invalid")
                 decoded = {column: _decode(row[column]) for column in columns}
+                if table in {"assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill"} and decoded.get("workspace_key") != incoming_key:
+                    raise MigrationError("transfer workspace ownership is invalid")
                 if table == "artifact":
                     if object_store is None or not isinstance(decoded["object_bytes"], bytes):
                         raise MigrationError("artifact object store is required")
@@ -186,7 +197,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                         json.loads(decoded["payload"])
                     except (TypeError, ValueError, UnicodeError) as exc:
                         raise MigrationError("transfer JSON payload is invalid") from exc
-                if table == "source" and (not isinstance(decoded["raw"], bytes) or not isinstance(decoded["digest"], str) or len(decoded["digest"]) != 64):
+                if table == "source" and (not isinstance(decoded["raw"], bytes) or not isinstance(decoded["digest"], str) or len(decoded["digest"]) != 64 or hashlib.sha256(decoded["raw"]).hexdigest() != decoded["digest"]):
                     raise MigrationError("transfer source evidence is invalid")
                 db_columns = DB_COLUMNS[table]
                 placeholders = ", ".join("?" for _ in db_columns)
@@ -203,7 +214,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                     if not existing or any(existing[column] != decoded[column] for column in db_columns):
                         raise MigrationError("transfer conflicts with existing data")
         if dialect == "postgres":
-            for table in ("source", "pilot_observation", "retention_run", "retention_event"):
+            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill"):
                 connection.execute(
                     "SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM " + table,
                     (table,),

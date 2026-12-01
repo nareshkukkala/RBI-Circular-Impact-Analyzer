@@ -114,7 +114,7 @@ Retention evaluation is explicit and workspace-scoped. Supply an approved policy
 
 ## Transactional database migrations
 
-Production uses the managed PostgreSQL 16 and private versioned object-storage paths represented by staging; local development remains SQLite with a protected local artifact root. The versioned migration runner owns the complete transactional schema and records its applied version before readiness succeeds. See the [migration runbook](./deployment/migrations/RUNBOOK.md) for apply, validate, backup, and SQLite-to-PostgreSQL transfer procedures. Do not enable traffic after a partial migration or repair one by dropping tables.
+Production uses the managed PostgreSQL 16 and private versioned object-storage paths represented by staging; local development remains SQLite with a protected local artifact root. The versioned migration runner owns the complete transactional schema and records its applied version before readiness succeeds. Use `python3 -m circular_app.backup create` and `restore` with an external mode-0600 HMAC key for local/CI integrity-manifested workspace drills; see the [migration runbook](./deployment/migrations/RUNBOOK.md) for apply, validate, backup, restore, and SQLite-to-PostgreSQL transfer procedures. Do not enable traffic after a partial migration or repair one by dropping tables.
 
 Terminate TLS at an approved reverse proxy or managed ingress before this WSGI server. Do not expose Gunicorn directly to an untrusted network; HTTP Basic credentials and workspace traffic must stay on encrypted transport.
 
