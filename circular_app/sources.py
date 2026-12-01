@@ -270,6 +270,7 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (sha256(str(database_path).encode()).hexdigest()[:32],))
             self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+            db.execute("UPDATE assessment_revision SET workspace_key = ? WHERE workspace_key IS NULL", (self.workspace_key,))
         self._backfill_artifacts()
 
     def _backfill_artifacts(self):
@@ -290,6 +291,7 @@ class Store:
                         source["raw"],
                         source["content_type"],
                         {"kind": "source-original", "source_id": source["id"], "source_version": source["version"], "publisher": source["publisher"], "backfilled": True},
+                        source["imported_at"],
                     )
                 if source["body_text"]:
                     parsed = db.execute(
@@ -304,6 +306,7 @@ class Store:
                             source["body_text"].encode("utf-8"),
                             "text/plain; charset=utf-8",
                             {"kind": "source-parsed", "source_id": source["id"], "source_version": source["version"], "status": source["parse_status"], "backfilled": True},
+                            source["imported_at"],
                         )
 
     def link_supplied_url(self, source_id, url):

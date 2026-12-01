@@ -1,6 +1,7 @@
 """Versioned schema, transfer, and managed-database boundary tests."""
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -19,6 +20,7 @@ from circular_app.migrations import (
 )
 from circular_app.migrations.transfer import export_sqlite, import_snapshot
 from circular_app.sources import Store
+from circular_app.retention import RetentionPolicy, purge_workspace
 
 
 class MigrationTests(unittest.TestCase):
@@ -30,7 +32,7 @@ class MigrationTests(unittest.TestCase):
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 versions = [(row[0], row[1]) for row in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
             self.assertTrue(REQUIRED_TABLES.issubset(tables))
-            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata")])
+            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events")])
             self.assertTrue(store.schema_ready())
 
     def test_migration_retry_is_idempotent_and_legacy_rows_survive(self):
@@ -56,7 +58,7 @@ class MigrationTests(unittest.TestCase):
                 versions = db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
                 artifacts = db.execute("SELECT artifact_type, size FROM artifact ORDER BY artifact_type").fetchall()
             self.assertEqual((row["publisher"], row["digest"], row["raw"]), ("RBI", "d" * 64, b"raw"))
-            self.assertEqual(versions, 2)
+            self.assertEqual(versions, 3)
             self.assertEqual([(item["artifact_type"], item["size"]) for item in artifacts], [("source-original", 3), ("source-parsed", 4)])
             self.assertTrue(store.schema_ready())
 
@@ -109,6 +111,7 @@ class MigrationTests(unittest.TestCase):
                 "https://rbi.org.in/a", "https://rbi.org.in/a", "RBI", "text/html",
                 b"<h1>Fixture</h1><p>Source evidence for migration.</p>",
             )
+            purge_workspace(source, RetentionPolicy(30, {}), now=datetime.now(timezone.utc), dry_run=True)
             source_path.chmod(0o600)
             snapshot = root / "transfer.json"
             export_sqlite(source_path, snapshot)
@@ -120,8 +123,10 @@ class MigrationTests(unittest.TestCase):
             import_snapshot(snapshot, target.connect, "sqlite", target.artifact_store)
             with target.connect() as db:
                 row = db.execute("SELECT id, digest, raw FROM source WHERE id = ?", (source_id,)).fetchone()
+                retention = db.execute("SELECT status FROM retention_run").fetchone()
             self.assertEqual(row["id"], source_id)
             self.assertEqual(row["raw"], b"<h1>Fixture</h1><p>Source evidence for migration.</p>")
+            self.assertEqual(retention["status"], "completed")
             self.assertTrue(target.schema_ready())
 
     def test_transfer_rejects_destructive_path_and_conflicting_rows(self):

@@ -42,7 +42,7 @@ Direct Jira is disabled by default. For a validated test destination, set `RBI_J
 
 This build uses SQLite in one loopback workspace. Use **Pilot scorecard** to record de-identified benchmark observations. Actual pilot results, hosted tenant isolation and operational controls remain pending.
 
-For named accounts, start with `python3 -m circular_app --accounts /path/to/accounts.json`. Keep the file outside the repo with restricted file permissions. Each entry has a unique `name`, a `role` of `analyst`, `compliance`, `product`, or `audit`, a password of at least 12 characters, and `entities` as an array of exact entity names or `null` for workspace-wide access. Workspace-wide analysts provision assessments and catalogs. Scoped accounts can open only granted assessments and their source history. Audit accounts see approved revisions and their associated sources. Set `RBI_AUDIT_RETENTION_DAYS` to restrict the period visible to audit accounts. Database retention and purge remain deployment tasks.
+For named accounts, start with `python3 -m circular_app --accounts /path/to/accounts.json`. Keep the file outside the repo with restricted file permissions. Each entry has a unique `name`, a `role` of `analyst`, `compliance`, `product`, or `audit`, a password of at least 12 characters, and `entities` as an array of exact entity names or `null` for workspace-wide access. Workspace-wide analysts provision assessments and catalogs. Scoped accounts can open only granted assessments and their source history. Audit accounts see approved revisions and their associated sources. Set `RBI_AUDIT_RETENTION_DAYS` to restrict the period visible to audit accounts. Database retention and purge are operator tasks and require an approved customer policy.
 
 ## Production WSGI runtime
 
@@ -109,6 +109,8 @@ gunicorn circular_app.wsgi:app
 ```
 
 `RBI_DATA_DIR` must be an existing absolute directory and `RBI_ACCOUNTS_FILE` an existing absolute JSON file in the named-account format above. When `RBI_ARTIFACT_BUCKET` is set, originals and parsed artifacts use private encrypted versioned object storage; otherwise local development uses a mode-0700 artifact root. Invalid paths, accounts, storage configuration, or retention settings fail startup without generating or printing credentials. The production boundary initializes `workspace.sqlite3` in the data directory and emits JSON request events without request bodies, document text, passwords, or provider tokens.
+
+Retention evaluation is explicit and workspace-scoped. Supply an approved policy such as `{"default_days":365,"artifact_days":{"source-original":730,"source-parsed":365}}` through `RBI_RETENTION_POLICY_JSON`, then run `python3 -m circular_app.retention --sqlite /absolute/path/workspace.sqlite3 --dry-run`. After reviewing the content-free summary, use `--confirm-purge` for deletion. Assessment references, approval/export history, pinned revisions, and unresolved integrations are held; storage failures are deferred for retry. The command records only counts, safe digests/keys, and reasons. A real customer schedule, legal holds, and managed purge-runtime permissions remain release-owner evidence rather than defaults.
 
 ## Transactional database migrations
 

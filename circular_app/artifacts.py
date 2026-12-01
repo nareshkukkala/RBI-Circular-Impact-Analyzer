@@ -161,6 +161,17 @@ class LocalArtifactStore:
         except (OSError, ValueError) as exc:
             raise ArtifactError("artifact is unavailable") from exc
 
+    def delete(self, key, scope, object_version=None):
+        _validate_scope(scope)
+        if not key.startswith(_scope_prefix(scope)):
+            raise ArtifactDenied("artifact scope does not match")
+        path = self._path(key)
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            raise ArtifactError("artifact deletion is unavailable") from exc
+
 
 class S3ArtifactStore:
     """Private S3-compatible store; the client is injectable for contract tests."""
@@ -239,6 +250,24 @@ class S3ArtifactStore:
         except Exception as exc:
             raise ArtifactError("artifact is unavailable") from exc
 
+    def delete(self, key, scope, object_version=None):
+        _validate_scope(scope)
+        if not key.startswith(_scope_prefix(scope)):
+            raise ArtifactDenied("artifact scope does not match")
+        if not object_version:
+            raise ArtifactError("versioned artifact deletion requires an object version")
+        request = {"Bucket": self.bucket, "Key": key}
+        if object_version:
+            request["VersionId"] = object_version
+        try:
+            self.client.delete_object(**request)
+            return True
+        except Exception as exc:
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if code in {"NoSuchVersion", "NoSuchKey", "404", "NotFound"}:
+                return True
+            raise ArtifactError("artifact deletion is unavailable") from exc
+
 
 def read_artifact(object_store, record, scope):
     """Read only the exact workspace/entity/revision-pinned artifact."""
@@ -251,7 +280,7 @@ def read_artifact(object_store, record, scope):
     return content
 
 
-def record_artifact(db, object_store, scope, content, media_type, provenance):
+def record_artifact(db, object_store, scope, content, media_type, provenance, created_at=None):
     """Persist immutable bytes first, then its scope-bound relational metadata."""
     _validate_scope(scope)
     if object_store is None or not isinstance(provenance, dict) or not isinstance(content, bytes) or not media_type:
@@ -265,8 +294,11 @@ def record_artifact(db, object_store, scope, content, media_type, provenance):
     columns = "workspace_key, artifact_type, storage_key, object_version, digest, size, media_type, provenance, source_id, assessment, revision, entity"
     values = (scope.workspace_key, scope.artifact_type, key, object_version, digest, len(content), media_type,
               json.dumps(provenance, ensure_ascii=False, sort_keys=True), scope.source_id, scope.assessment, scope.revision, scope.entity)
+    if created_at is not None:
+        columns += ", created_at"
+        values += (created_at,)
     cursor = db.execute(
-        f"INSERT OR IGNORE INTO artifact ({columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        f"INSERT OR IGNORE INTO artifact ({columns}) VALUES ({', '.join('?' for _ in values)})",
         values,
     )
     if cursor.rowcount == 0:

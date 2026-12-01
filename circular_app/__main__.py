@@ -28,7 +28,7 @@ from .telemetry import emit, emit_request, request_id
 _DEFAULT_RETENTION = object()
 REQUIRED_RUNTIME_TABLES = frozenset({
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
-    "catalog_revision", "pilot_observation", "artifact",
+    "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event",
 })
 
 

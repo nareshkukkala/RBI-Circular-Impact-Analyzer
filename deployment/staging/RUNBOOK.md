@@ -14,6 +14,7 @@ This runbook describes the controlled staging boundary for the RBI Circular Impa
 - Build the Story 1.2 image and pass its immutable ECR digest as `ArtifactImageUri`. Do not pass a mutable tag.
 - Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. Pass only their ARNs; never put secret values in this repository or a parameter file.
 - Confirm `StagingBucket` is private, versioned, and KMS-encrypted. The task receives it as `RBI_ARTIFACT_BUCKET` and the staging KMS key as `RBI_ARTIFACT_KMS_KEY_ID`; verify object keys remain under the workspace prefix and cross-environment reads are denied.
+- Run retention only from an authorized purge runtime after the customer policy is approved. Supply `RBI_RETENTION_POLICY_JSON` and execute `python3 -m circular_app.retention --sqlite /absolute/path/workspace.sqlite3 --dry-run` for evaluation; after reviewing the content-free summary, use `--confirm-purge` for deletion. The application ECS task role does not receive object-delete permission.
 - Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
 - Supply the approved worker command explicitly. This template has no worker default because the durable worker is delivered by Epic 4.
 

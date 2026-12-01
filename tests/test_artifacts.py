@@ -76,6 +76,11 @@ class ArtifactTests(unittest.TestCase):
                 self.get = kwargs
                 return {"Body": Body(), "Metadata": {"sha256": hashlib.sha256(b"object bytes").hexdigest()}}
 
+            def delete_object(self, **kwargs):
+                error = RuntimeError("already deleted")
+                error.response = {"Error": {"Code": "NoSuchVersion"}}
+                raise error
+
         client = Client()
         kms_arn = "arn:aws:kms:ap-south-1:111122223333:key/test"
         store = S3ArtifactStore("rbi-artifacts", kms_arn, client=client)
@@ -90,6 +95,7 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(client.get["VersionId"], version)
         with self.assertRaises(ArtifactDenied):
             store.get(key, ArtifactScope("workspace-b", "source-original", source_id=1), version)
+        self.assertTrue(store.delete(key, scope, version))
 
 
 if __name__ == "__main__":

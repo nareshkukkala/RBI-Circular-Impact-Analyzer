@@ -110,6 +110,8 @@ class StagingDeploymentTests(unittest.TestCase):
             "never record credentials",
             "RBI_ARTIFACT_BUCKET",
             "RBI_ARTIFACT_KMS_KEY_ID",
+            "RBI_RETENTION_POLICY_JSON",
+            "--dry-run",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected.lower(), runbook.lower())

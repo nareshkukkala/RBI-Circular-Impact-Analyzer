@@ -4,26 +4,31 @@ from contextlib import closing
 from dataclasses import dataclass
 
 
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
+    "retention_run", "retention_event",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
     "source": {"id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"},
     "supplied_source_link": {"source_id", "url"},
     "workspace_identity": {"singleton", "key"},
-    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created"},
+    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created", "workspace_key"},
     "catalog_revision": {"kind", "id", "version", "payload", "original", "actor", "created"},
     "pilot_observation": {"id", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "actor", "recorded_at"},
     "artifact": {"id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at"},
+    "retention_run": {"id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"},
+    "retention_event": {"id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx"},
     "assessment_revision": {"assessment_created_idx"},
     "catalog_revision": {"catalog_kind_id_idx"},
     "artifact": {"artifact_scope_idx", "artifact_pin_idx"},
+    "retention_run": {"retention_run_workspace_idx"},
+    "retention_event": {"retention_event_artifact_idx"},
 }
 
 
@@ -165,8 +170,53 @@ POSTGRES_MIGRATION = _postgresize(SQLITE_MIGRATION)
 POSTGRES_ARTIFACT_MIGRATION = _postgresize(SQLITE_ARTIFACT_MIGRATION)
 
 
+SQLITE_RETENTION_MIGRATION = Migration(
+    3,
+    "retention_runs_and_events",
+    (
+        "ALTER TABLE assessment_revision ADD COLUMN workspace_key TEXT",
+        """CREATE TABLE IF NOT EXISTS retention_run (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            policy TEXT NOT NULL,
+            started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed_at TEXT,
+            status TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+            evaluated INTEGER NOT NULL DEFAULT 0 CHECK (evaluated >= 0),
+            purged INTEGER NOT NULL DEFAULT 0 CHECK (purged >= 0),
+            protected INTEGER NOT NULL DEFAULT 0 CHECK (protected >= 0),
+            deferred INTEGER NOT NULL DEFAULT 0 CHECK (deferred >= 0),
+            retained INTEGER NOT NULL DEFAULT 0 CHECK (retained >= 0)
+        )""",
+        """CREATE TABLE IF NOT EXISTS retention_event (
+            id INTEGER PRIMARY KEY,
+            run_id INTEGER NOT NULL REFERENCES retention_run(id),
+            workspace_key TEXT NOT NULL,
+            artifact_id INTEGER,
+            action TEXT NOT NULL CHECK (action IN ('deletion_started', 'purged', 'protected', 'deferred', 'retained')),
+            reason TEXT NOT NULL,
+            storage_key TEXT,
+            digest TEXT,
+            object_version TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS retention_run_workspace_idx ON retention_run(workspace_key, started_at)",
+        "CREATE INDEX IF NOT EXISTS retention_event_artifact_idx ON retention_event(artifact_id, created_at)",
+    ),
+)
+
+
+POSTGRES_RETENTION_MIGRATION = _postgresize(SQLITE_RETENTION_MIGRATION)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
+
+
+def _has_column(connection, dialect, table, column):
+    if dialect == "sqlite":
+        return column in {row[1] for row in _execute(connection, f'PRAGMA table_info("{table}")').fetchall()}
+    return bool(_execute(connection, "SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=%s AND column_name=%s", (table, column)).fetchone())
 
 
 def _close(connection):
@@ -189,17 +239,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_ARTIFACT_MIGRATION
+        return SQLITE_RETENTION_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_ARTIFACT_MIGRATION
+        return POSTGRES_RETENTION_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 
@@ -216,6 +266,8 @@ def apply_migrations(connect, dialect="sqlite"):
             if version in applied:
                 continue
             for statement in statements:
+                if statement.startswith("ALTER TABLE assessment_revision ADD COLUMN workspace_key") and _has_column(connection, dialect, "assessment_revision", "workspace_key"):
+                    continue
                 _execute(connection, statement)
             _execute(connection, "INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (version, name))
         version_now, missing = _schema_status(connection, dialect)

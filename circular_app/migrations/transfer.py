@@ -16,16 +16,18 @@ from ..artifacts import ArtifactScope, LocalArtifactStore, artifact_key
 
 TRANSFER_TABLES = (
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
-    "catalog_revision", "pilot_observation", "artifact",
+    "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event",
 )
 TRANSFER_COLUMNS = {
     "source": ("id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
     "supplied_source_link": ("source_id", "url"),
     "workspace_identity": ("singleton", "key"),
-    "assessment_revision": ("assessment", "revision", "payload", "actor", "event", "created"),
+    "assessment_revision": ("assessment", "revision", "payload", "actor", "event", "created", "workspace_key"),
     "catalog_revision": ("kind", "id", "version", "payload", "original", "actor", "created"),
     "pilot_observation": ("id", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "numerator", "denominator", "manual_seconds", "assisted_seconds", "source_pages", "baseline_pages", "actor", "recorded_at"),
     "artifact": ("id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at", "object_bytes"),
+    "retention_run": ("id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"),
+    "retention_event": ("id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"),
 }
 DB_COLUMNS = {table: columns[:-1] if table == "artifact" else columns for table, columns in TRANSFER_COLUMNS.items()}
 PRIMARY_KEYS = {
@@ -36,6 +38,8 @@ PRIMARY_KEYS = {
     "catalog_revision": ("kind", "id", "version"),
     "pilot_observation": ("id",),
     "artifact": ("id",),
+    "retention_run": ("id",),
+    "retention_event": ("id",),
 }
 
 
@@ -199,7 +203,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                     if not existing or any(existing[column] != decoded[column] for column in db_columns):
                         raise MigrationError("transfer conflicts with existing data")
         if dialect == "postgres":
-            for table in ("source", "pilot_observation"):
+            for table in ("source", "pilot_observation", "retention_run", "retention_event"):
                 connection.execute(
                     "SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM " + table,
                     (table,),

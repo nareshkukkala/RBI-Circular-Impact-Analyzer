@@ -74,14 +74,14 @@ class Workflow:
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             identifier, = db.execute("SELECT COALESCE(MAX(assessment),0)+1 FROM assessment_revision").fetchone()
-            self.insert(db, identifier, 1, payload, actor, "Created")
+            self.insert(db, identifier, 1, payload, actor, "Created", self.workspace_key)
         return identifier
 
     @staticmethod
-    def insert(db, identifier, revision, data, actor, event):
+    def insert(db, identifier, revision, data, actor, event, workspace_key=None):
         db.execute(
-            "INSERT INTO assessment_revision (assessment,revision,payload,actor,event) VALUES (?,?,?,?,?)",
-            (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event),
+            "INSERT INTO assessment_revision (assessment,revision,payload,actor,event,workspace_key) VALUES (?,?,?,?,?,?)",
+            (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key),
         )
 
     def records(self):
@@ -207,7 +207,7 @@ class Workflow:
                     exported["mapping"] = csv_mapping_from_env()
                     exported["origin"] = workspace_origin()
                     exported["stories"] = [story["id"] for story in active_stories(data)]
-            self.insert(db, identifier, expected + 1, data, identity or actor, action)
+            self.insert(db, identifier, expected + 1, data, identity or actor, action, self.workspace_key)
         return data
 
 
@@ -284,7 +284,7 @@ class Workflow:
                     "source_url": payload["source_url"], "gap_url": payload["gap_id"],
                     "started_at": utc_stamp(),
                 }
-                self.insert(db, identifier, expected + 1, data, identity or actor, "Jira dispatch authorized")
+                self.insert(db, identifier, expected + 1, data, identity or actor, "Jira dispatch authorized", self.workspace_key)
         result = client.lookup(marker) if action == "jira_reconcile" else client.create(payload, marker)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -299,7 +299,7 @@ class Workflow:
                 **current["jira"][key], **asdict(result), "status": "uncertain" if result.status == "not_found" else result.status,
                 "destination": destination, "marker": marker,
             }
-            self.insert(db, identifier, latest["revision"] + 1, current, identity or actor, "Jira outcome recorded")
+            self.insert(db, identifier, latest["revision"] + 1, current, identity or actor, "Jira outcome recorded", self.workspace_key)
         return current["jira"][key]
 
 

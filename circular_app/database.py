@@ -122,6 +122,7 @@ class PostgresStore(Store):
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (sha256(url.encode()).hexdigest()[:32],))
             self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+            db.execute("UPDATE assessment_revision SET workspace_key = ? WHERE workspace_key IS NULL", (self.workspace_key,))
         self._backfill_artifacts()
 
     def connect(self):
