@@ -269,6 +269,8 @@ def verify_packaged_callable():
         environment["PYTHONPATH"] = str(target)
         environment["RBI_DATA_DIR"] = str(data_dir)
         environment["RBI_ACCOUNTS_FILE"] = str(accounts_file)
+        environment["RBI_ENVIRONMENT"] = "test"
+        environment["RBI_AUTH_MODE"] = "local"
         try:
             imported = subprocess.run(
                 [sys.executable, "-c", "import circular_app.wsgi; assert circular_app.wsgi.app"],

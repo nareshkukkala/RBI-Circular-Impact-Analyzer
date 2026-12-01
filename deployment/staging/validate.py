@@ -106,8 +106,11 @@ def from_env(env=None):
         raise StagingConfigurationError("STAGING_ORIGIN_BOUNDARY_INVALID", ("RBI_STAGING_ORIGIN", "RBI_PRODUCTION_ORIGIN"))
 
     # RuntimeConfig retains the repository's strict absolute-path and permission checks.
+    # The live OIDC JSON is materialized by staging_entrypoint from the secret reference;
+    # offline preflight must not invent issuer or audience values.
     try:
-        runtime = RuntimeConfig.from_env(env)
+        runtime_env = dict(env, RBI_ENVIRONMENT="test", RBI_AUTH_MODE="local")
+        runtime = RuntimeConfig.from_env(runtime_env)
     except ConfigurationError as exc:
         raise StagingConfigurationError("STAGING_RUNTIME_CONFIG_INVALID") from exc
 
@@ -204,8 +207,19 @@ def validate_manifest(path=TEMPLATE):
             raise StagingConfigurationError("STAGING_WEB_ENTRYPOINT_INVALID")
         if worker.get("Command") != {"Ref": "WorkerCommand"}:
             raise StagingConfigurationError("STAGING_WORKER_COMMAND_NOT_CONFIGURABLE")
-        if web.get("Environment", [])[1].get("Value") != "web" or worker.get("Environment", [])[1].get("Value") != "worker":
+        web_environment = {entry.get("Name"): entry.get("Value") for entry in web.get("Environment", [])}
+        worker_environment = {entry.get("Name"): entry.get("Value") for entry in worker.get("Environment", [])}
+        if web_environment.get("RBI_PROCESS_ROLE") != "web" or worker_environment.get("RBI_PROCESS_ROLE") != "worker":
             raise StagingConfigurationError("STAGING_PROCESS_BOUNDARY_INVALID")
+        web_secrets = {entry.get("Name") for entry in web.get("Secrets", [])}
+        worker_secrets = {entry.get("Name") for entry in worker.get("Secrets", [])}
+        if web_environment.get("RBI_AUTH_MODE") != "oidc" or "RBI_STAGING_ACCOUNTS_JSON" not in web_secrets or "RBI_STAGING_OIDC_SECRET_ARN" not in web_secrets:
+            raise StagingConfigurationError("STAGING_HOSTED_IDENTITY_INVALID")
+        if (web_environment.get("RBI_OIDC_ISSUER") != {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${StagingUserPool}"}
+                or web_environment.get("RBI_OIDC_AUDIENCE") != {"Ref": "StagingUserPoolClient"}):
+            raise StagingConfigurationError("STAGING_HOSTED_IDENTITY_BOUNDARY_INVALID")
+        if "RBI_AUTH_MODE" in worker_environment or "RBI_STAGING_OIDC_SECRET_ARN" in worker_secrets:
+            raise StagingConfigurationError("STAGING_WORKER_IDENTITY_SCOPE_INVALID")
         for task in (web, worker):
             jira_values = [entry.get("Value") for entry in task.get("Environment", []) if entry.get("Name") == "RBI_JIRA_ENABLED"]
             if jira_values and jira_values != ["0"]:

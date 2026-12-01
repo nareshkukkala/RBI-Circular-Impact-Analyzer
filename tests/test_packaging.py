@@ -152,6 +152,8 @@ class PackagingContractTests(unittest.TestCase):
                 "PYTHONPATH": str(target),
                 "RBI_DATA_DIR": str(data_dir),
                 "RBI_ACCOUNTS_FILE": str(account_file),
+                "RBI_ENVIRONMENT": "test",
+                "RBI_AUTH_MODE": "local",
             }
             imported = subprocess.run(
                 [sys.executable, "-c", "import circular_app.wsgi; assert circular_app.wsgi.app"],

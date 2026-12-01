@@ -42,7 +42,15 @@ Direct Jira is disabled by default. For a validated test destination, set `RBI_J
 
 This build uses SQLite in one loopback workspace. Use **Pilot scorecard** to record de-identified benchmark observations. Actual pilot results, hosted tenant isolation and operational controls remain pending.
 
-For named accounts, start with `python3 -m circular_app --accounts /path/to/accounts.json`. Keep the file outside the repo with restricted file permissions. Each entry has a unique `name`, a `role` of `analyst`, `compliance`, `product`, or `audit`, a password of at least 12 characters, and `entities` as an array of exact entity names or `null` for workspace-wide access. Workspace-wide analysts provision assessments and catalogs. Scoped accounts can open only granted assessments and their source history. Audit accounts see approved revisions and their associated sources. Set `RBI_AUDIT_RETENTION_DAYS` to restrict the period visible to audit accounts. Database retention and purge are operator tasks and require an approved customer policy.
+For named accounts, start with `python3 -m circular_app --accounts /path/to/accounts.json`. Keep the file outside the repo with restricted file permissions. Each entry has a unique `name`, a `role` of `analyst`, `compliance`, `product`, or `audit`, a password of at least 12 characters, and `entities` as an array of exact entity names or `null` for workspace-wide access. Hosted accounts may also set `identity` to the verified Cognito `sub` (or verified Cognito username) that maps to the named account. Workspace-wide analysts provision assessments and catalogs. Scoped accounts can open only granted assessments and their source history. Audit accounts see approved revisions and their associated sources. Set `RBI_AUDIT_RETENTION_DAYS` to restrict the period visible to audit accounts. Database retention and purge are operator tasks and require an approved customer policy.
+
+## Hosted identity configuration
+
+Staging and production use AWS Cognito OIDC. Set `RBI_ENVIRONMENT=staging` or `production`, `RBI_AUTH_MODE=oidc`, `RBI_OIDC_PROVIDER=cognito`, the environment-specific HTTPS `RBI_OIDC_ISSUER`, `RBI_OIDC_AUDIENCE`, and (optionally) same-origin `RBI_OIDC_JWKS_URL`. The default JWKS endpoint is `<issuer>/.well-known/jwks.json`. Set `RBI_OIDC_REVOCATION_FILE` to an absolute, shared durable denylist path; a missing or unreadable denylist fails authentication closed. A denylist may be a JSON array of Cognito subjects, identity references, or token `jti` values; it is reloaded for each request so deprovisioning takes effect immediately.
+
+The application accepts only signed `RS256` bearer tokens whose Cognito issuer, audience/client ID, expiry, token use, required subject, and JWKS key match the configured environment. Invalid, expired, unsupported, unmapped, and revoked identities receive a generic `401`; bearer values and claims are never logged. The verified subject is mapped to the existing named account, after which the existing role and entity-grant checks apply. Authentication telemetry contains only a hashed identity reference, outcome, request ID, and UTC timestamp.
+
+Local Basic authentication remains available only when the environment is `development` or `test` and `RBI_AUTH_MODE=local` (the local application command uses this mode). Staging and production fail startup when hosted-identity settings are missing or when local mode is requested. Keep Cognito user pools, app clients, account mappings, denylist, database, object storage, and credentials separate between staging and production. Live staging evidence must prove valid-token access, generic denial for malformed/expired/wrong-scope/unsupported-algorithm tokens, immediate revocation, correct named-account/entity authorization, and redacted authentication logs before identity enablement is claimed.
 
 ## Production WSGI runtime
 
@@ -102,9 +110,15 @@ The same callable is used to run the production server:
 ```sh
 export RBI_DATA_DIR=/srv/rbi-circular-impact-analyzer
 export RBI_ACCOUNTS_FILE=/etc/rbi-circular-impact-analyzer/accounts.json
+export RBI_ENVIRONMENT=production
+export RBI_AUTH_MODE=oidc
+export RBI_OIDC_PROVIDER=cognito
+export RBI_OIDC_ISSUER=https://cognito-idp.ap-south-1.amazonaws.com/PRODUCTION_USER_POOL_ID
+export RBI_OIDC_AUDIENCE=PRODUCTION_APP_CLIENT_ID
+export RBI_OIDC_REVOCATION_FILE=/srv/rbi-circular-impact-analyzer/revoked-identities.json
 export RBI_AUDIT_RETENTION_DAYS=30 # optional, 1–9999
-export RBI_ARTIFACT_BUCKET=rbi-analyzer-staging-example
-export RBI_ARTIFACT_KMS_KEY_ID=arn:aws:kms:ap-south-1:111122223333:key/example
+export RBI_ARTIFACT_BUCKET=rbi-analyzer-production-example
+export RBI_ARTIFACT_KMS_KEY_ID=arn:aws:kms:ap-south-1:444455556666:key/production-example
 gunicorn circular_app.wsgi:app
 ```
 

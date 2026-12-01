@@ -76,10 +76,16 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertIn("/health/ready", web["ContainerDefinitions"][0]["HealthCheck"]["Command"][-1])
         self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
         self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
+        self.assertIn("RBI_STAGING_ACCOUNTS_JSON", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
         for task in (web, worker):
             environment = {item["Name"]: item["Value"] for item in task["ContainerDefinitions"][0]["Environment"]}
+            self.assertEqual(environment.get("RBI_AUTH_MODE"), "oidc" if task is web else None)
             self.assertEqual(environment["RBI_ARTIFACT_BUCKET"], {"Ref": "StagingBucket"})
             self.assertEqual(environment["RBI_ARTIFACT_KMS_KEY_ID"], {"Fn::GetAtt": ["StagingKey", "Arn"]})
+        web_environment = {item["Name"]: item["Value"] for item in web["ContainerDefinitions"][0]["Environment"]}
+        self.assertEqual(web_environment["RBI_OIDC_ISSUER"], {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${StagingUserPool}"})
+        self.assertEqual(web_environment["RBI_OIDC_AUDIENCE"], {"Ref": "StagingUserPoolClient"})
+        self.assertIn("StagingUserPool", json.dumps(web_environment["RBI_OIDC_ISSUER"]))
         self.assertNotIn("RBI_STAGING_ACCOUNTS_JSON", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
 
     def test_task_permissions_and_egress_are_staging_scoped(self):
@@ -196,6 +202,11 @@ class StagingDeploymentTests(unittest.TestCase):
                 "RBI_STAGING_ACCOUNTS_JSON": json.dumps([
                     {"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}
                 ]),
+                "RBI_STAGING_OIDC_SECRET_ARN": json.dumps({
+                    "issuer": "https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_example",
+                    "audience": "staging-client",
+                    "revocation_file": str(Path(temp) / "data" / "revoked-identities.json"),
+                }),
             }
             path = prepare_environment(environment)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -206,6 +217,26 @@ class StagingDeploymentTests(unittest.TestCase):
             self.assertIn("STAGING_ACCOUNTS_INVALID", str(error.exception))
             self.assertNotIn("not-json", str(error.exception))
 
+    def test_staging_entrypoint_materializes_oidc_config_without_retaining_secret(self):
+        with TemporaryDirectory() as temp:
+            data_dir = Path(temp) / "data"
+            environment = {
+                "RBI_DATA_DIR": str(data_dir),
+                "RBI_STAGING_ACCOUNTS_JSON": json.dumps([
+                    {"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}
+                ]),
+                "RBI_STAGING_OIDC_SECRET_ARN": json.dumps({
+                    "issuer": "https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_example",
+                    "audience": "staging-client",
+                    "revocation_file": str(data_dir / "revoked-identities.json"),
+                }),
+            }
+            path = prepare_environment(environment)
+            self.addCleanup(path.unlink, missing_ok=True)
+            self.assertEqual(environment["RBI_AUTH_MODE"], "oidc")
+            self.assertEqual(environment["RBI_OIDC_PROVIDER"], "cognito")
+            self.assertNotIn("RBI_STAGING_OIDC_SECRET_ARN", environment)
+
     def test_staging_entrypoint_prepares_before_starting_the_requested_command(self):
         with TemporaryDirectory() as temp:
             environment = {
@@ -213,6 +244,11 @@ class StagingDeploymentTests(unittest.TestCase):
                 "RBI_STAGING_ACCOUNTS_JSON": json.dumps([
                     {"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}
                 ]),
+                "RBI_STAGING_OIDC_SECRET_ARN": json.dumps({
+                    "issuer": "https://cognito-idp.ap-south-1.amazonaws.com/ap-south-1_example",
+                    "audience": "staging-client",
+                    "revocation_file": str(Path(temp) / "data" / "revoked-identities.json"),
+                }),
             }
             with patch.dict("os.environ", environment, clear=False), patch("circular_app.staging_entrypoint.subprocess.Popen") as popen:
                 process = popen.return_value

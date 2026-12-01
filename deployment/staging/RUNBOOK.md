@@ -12,10 +12,11 @@ This runbook describes the controlled staging boundary for the RBI Circular Impa
   ```
 
 - Build the Story 1.2 image and pass its immutable ECR digest as `ArtifactImageUri`. Do not pass a mutable tag.
-- Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. Pass only their ARNs; never put secret values in this repository or a parameter file.
+- Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. The OIDC secret must contain only staging JSON configuration with `issuer`, `audience`, and a shared durable `revocation_file` path, plus optional `jwks_url`; it must point to the staging Cognito user pool. Pass only their ARNs; never put secret values in this repository or a parameter file.
 - Confirm `StagingBucket` is private, versioned, and KMS-encrypted. The task receives it as `RBI_ARTIFACT_BUCKET` and the staging KMS key as `RBI_ARTIFACT_KMS_KEY_ID`; verify object keys remain under the workspace prefix and cross-environment reads are denied.
 - Run retention only from an authorized purge runtime after the customer policy is approved. Supply `RBI_RETENTION_POLICY_JSON` and execute `python3 -m circular_app.retention --sqlite /absolute/path/workspace.sqlite3 --dry-run` for evaluation; after reviewing the content-free summary, use `--confirm-purge` for deletion. The application ECS task role does not receive object-delete permission.
 - Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
+- Confirm the staging Cognito issuer, app-client audience, JWKS endpoint, and revocation denylist are distinct from production. Do not claim hosted identity is enabled from the template alone; the signed-token and revocation probes below require live staging evidence.
 - Supply the approved worker command explicitly. This template has no worker default because the durable worker is delivered by Epic 4.
 
 ## Validate and preview
@@ -84,6 +85,8 @@ export STAGING_ORIGIN=https://staging.APPROVED_DOMAIN
 curl --fail --silent --show-error "$STAGING_ORIGIN/health/live"
 curl --fail --silent --show-error "$STAGING_ORIGIN/health/ready"
 ```
+
+For the hosted-identity probe, use a staging Cognito token signed by the configured pool and verify the following without recording the token: a valid token reaches only the mapped named account and entity grants; malformed, expired, wrong-issuer/audience, unsupported-algorithm, unmapped, and revoked tokens receive generic `401`; and the authentication event contains only `identity_ref`, `outcome`, `request_id`, and `timestamp`. Add the subject or token `jti` to the staging denylist, repeat the request, and confirm denial on the next request. Repeat the same checks with production configuration only after its separate identity and data boundary is approved.
 
 Expected probe responses are status `200`; readiness must become `503` with `{"status":"unavailable"}` when the database/schema dependency is unavailable. Confirm HTTP redirects to HTTPS, Gunicorn is not publicly reachable, Jira remains disabled, and logs contain only safe IDs, stages, durations, and outcomes.
 

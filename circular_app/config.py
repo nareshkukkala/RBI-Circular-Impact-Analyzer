@@ -7,6 +7,8 @@ import re
 import stat
 from urllib.parse import urlsplit
 
+from .identity import IdentityConfig
+
 
 class ConfigurationError(ValueError):
     """Raised when production configuration cannot be used safely."""
@@ -23,6 +25,9 @@ class RuntimeConfig:
     database_url: str | None = None
     artifact_bucket: str | None = None
     artifact_kms_key_id: str | None = None
+    environment: str = "development"
+    auth_mode: str = "local"
+    identity_config: IdentityConfig | None = None
 
     @property
     def database_path(self):
@@ -33,6 +38,22 @@ class RuntimeConfig:
         env = os.environ if env is None else env
         data_dir = cls._directory(env.get("RBI_DATA_DIR"), "RBI_DATA_DIR")
         accounts_file = cls._file(env.get("RBI_ACCOUNTS_FILE"), "RBI_ACCOUNTS_FILE")
+        environment_value = env.get("RBI_ENVIRONMENT", "development")
+        if not isinstance(environment_value, str):
+            raise ConfigurationError("RBI_ENVIRONMENT must be a string.")
+        environment = environment_value.strip().lower()
+        if environment not in {"development", "test", "staging", "production"}:
+            raise ConfigurationError("RBI_ENVIRONMENT must be development, test, staging, or production.")
+        auth_mode_value = env.get("RBI_AUTH_MODE", "")
+        if not isinstance(auth_mode_value, str):
+            raise ConfigurationError("RBI_AUTH_MODE must be a string.")
+        auth_mode = auth_mode_value.strip().lower()
+        if not auth_mode:
+            auth_mode = "oidc" if environment in {"staging", "production"} else "local"
+        if auth_mode not in {"local", "oidc"}:
+            raise ConfigurationError("RBI_AUTH_MODE must be local or oidc.")
+        if auth_mode == "local" and environment in {"staging", "production"}:
+            raise ConfigurationError("Hosted identity is required in staging and production.")
         raw_retention = env.get("RBI_AUDIT_RETENTION_DAYS", "")
         if raw_retention and not RETENTION_PATTERN.fullmatch(raw_retention):
             raise ConfigurationError(
@@ -54,7 +75,52 @@ class RuntimeConfig:
             raise ConfigurationError("RBI_ARTIFACT_BUCKET and RBI_ARTIFACT_KMS_KEY_ID must be configured together.")
         if artifact_kms_key_id and not re.fullmatch(r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+", artifact_kms_key_id):
             raise ConfigurationError("RBI_ARTIFACT_KMS_KEY_ID must be a customer-managed KMS key ARN.")
-        return cls(data_dir, accounts_file, int(raw_retention) if raw_retention else None, database_url or None, artifact_bucket, artifact_kms_key_id)
+        identity_config = None
+        if auth_mode == "oidc":
+            provider_value = env.get("RBI_OIDC_PROVIDER", "cognito")
+            issuer_value = env.get("RBI_OIDC_ISSUER", "")
+            audience_value = env.get("RBI_OIDC_AUDIENCE", "")
+            jwks_value = env.get("RBI_OIDC_JWKS_URL", "")
+            revocation_value = env.get("RBI_OIDC_REVOCATION_FILE", "")
+            if not all(isinstance(value, str) for value in (provider_value, issuer_value, audience_value, jwks_value, revocation_value)):
+                raise ConfigurationError("Hosted identity configuration values must be strings.")
+            provider = provider_value.strip().lower()
+            if provider != "cognito":
+                raise ConfigurationError("RBI_OIDC_PROVIDER must be cognito.")
+            issuer = issuer_value.strip().rstrip("/")
+            audience = audience_value.strip()
+            if not issuer or not audience:
+                raise ConfigurationError("RBI_OIDC_ISSUER and RBI_OIDC_AUDIENCE are required for hosted identity.")
+            try:
+                parsed_issuer = urlsplit(issuer)
+                jwks_url = jwks_value.strip() or issuer + "/.well-known/jwks.json"
+                parsed_jwks = urlsplit(jwks_url)
+                issuer_port = parsed_issuer.port or 443
+                jwks_port = parsed_jwks.port or 443
+            except ValueError as exc:
+                raise ConfigurationError("Hosted identity URLs are invalid.") from exc
+            issuer_origin = (parsed_issuer.scheme.lower(), parsed_issuer.hostname.lower() if parsed_issuer.hostname else None, issuer_port)
+            jwks_origin = (parsed_jwks.scheme.lower(), parsed_jwks.hostname.lower() if parsed_jwks.hostname else None, jwks_port)
+            if (parsed_issuer.scheme != "https" or not parsed_issuer.hostname
+                    or parsed_issuer.username or parsed_issuer.password
+                    or parsed_issuer.query or parsed_issuer.fragment
+                    or parsed_jwks.scheme != "https" or not parsed_jwks.hostname
+                    or parsed_jwks.username or parsed_jwks.password
+                    or parsed_jwks.query or parsed_jwks.fragment
+                    or issuer_origin != jwks_origin
+                    or parsed_issuer.hostname != "cognito-idp.ap-south-1.amazonaws.com"
+                    or not re.fullmatch(r"/ap-south-1_[A-Za-z0-9]+", parsed_issuer.path)):
+                raise ConfigurationError("Hosted identity issuer and JWKS URLs must be HTTPS and same-origin.")
+            revocation_value = revocation_value.strip()
+            revocation_file = Path(revocation_value) if revocation_value else data_dir / "revoked-identities.json"
+            if not revocation_file.is_absolute():
+                raise ConfigurationError("RBI_OIDC_REVOCATION_FILE must be an absolute path.")
+            identity_config = IdentityConfig(provider, issuer, audience, jwks_url, revocation_file)
+        return cls(
+            data_dir, accounts_file, int(raw_retention) if raw_retention else None,
+            database_url or None, artifact_bucket, artifact_kms_key_id,
+            environment, auth_mode, identity_config,
+        )
 
     @staticmethod
     def _directory(value, name):

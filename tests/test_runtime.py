@@ -36,6 +36,8 @@ class RuntimeTests(unittest.TestCase):
         return {
             "RBI_DATA_DIR": self.directory,
             "RBI_ACCOUNTS_FILE": str(account_file),
+            "RBI_ENVIRONMENT": "test",
+            "RBI_AUTH_MODE": "local",
             **extra,
         }
 
@@ -196,7 +198,7 @@ class RuntimeTests(unittest.TestCase):
     def test_production_factory_loads_accounts_and_rejects_invalid_entries(self):
         values = self.config()
         with patch.dict("os.environ", values, clear=False):
-            wsgi = importlib.import_module("circular_app.wsgi")
+            wsgi = importlib.reload(importlib.import_module("circular_app.wsgi"))
         self.assertIsNotNone(wsgi.app)
         self.assertTrue((Path(self.directory) / "workspace.sqlite3").exists())
         invalid = self.config(accounts=[{"name": "bad", "role": "analyst", "password": "short"}])

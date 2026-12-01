@@ -17,12 +17,13 @@ from wsgiref.simple_server import make_server
 from .sources import MAX_BYTES, IntakeError, PublisherRefused, Store, fetch, publisher
 from .artifacts import ArtifactError, ArtifactScope, read_artifact, record_from_row
 from .workflow import Workflow, active_stories, linked_gap_ids
-from .access import Account, authenticate, configured_accounts
+from .access import Account, authenticate, authenticate_hosted, configured_accounts
 from .catalog import Catalog
 from .pilot import Pilot
 from .inspection import source_view
 from . import workspace
-from .telemetry import emit, emit_request, request_id
+from .identity import IdentityError, utc_timestamp
+from .telemetry import emit, emit_authentication, emit_request, request_id
 
 
 _DEFAULT_RETENTION = object()
@@ -250,7 +251,10 @@ def urlencoded(env, limit=200000):
     return workspace.values(parse_qs(body.decode(), keep_blank_values=True, max_num_fields=32))
 
 def application(store, password, retrieve=fetch, reviewer_passwords=None, named_accounts=None,
-                audit_retention=_DEFAULT_RETENTION, logger=None):
+                audit_retention=_DEFAULT_RETENTION, logger=None, auth_mode="local",
+                identity_verifier=None):
+    if auth_mode not in {"local", "oidc"} or (auth_mode == "oidc" and identity_verifier is None):
+        raise ValueError("Hosted identity configuration is required for OIDC authentication.")
     workflow = Workflow(store)
     if audit_retention is _DEFAULT_RETENTION:
         configured_retention = os.environ.get("RBI_AUDIT_RETENTION_DAYS", "")
@@ -270,6 +274,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         request_marker = env["circular.request_id"]
         method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
         account = None
+        identity = None
 
         def respond(status, body=b"", content_type="text/html; charset=utf-8", extra=(), inline_pdf=False):
             status_code = int(status.split(" ", 1)[0])
@@ -317,8 +322,24 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                                "application/json; charset=utf-8")
             return respond("200 OK", b'{"status":"ready"}\n', "application/json; charset=utf-8")
 
-        account = authenticate(accounts, env.get("HTTP_AUTHORIZATION", ""))
+        authorization = env.get("HTTP_AUTHORIZATION", "")
+        try:
+            if auth_mode == "oidc":
+                account, identity = authenticate_hosted(accounts, identity_verifier, authorization)
+                env["circular.identity"] = identity
+                env["circular.identity_reference"] = identity.identity_reference
+                emit_authentication(logger, request_marker, identity.identity_reference, "authenticated", utc_timestamp())
+            else:
+                account = authenticate(accounts, authorization)
+                identity_reference = f"local:{account.name}" if account else None
+                emit_authentication(logger, request_marker, identity_reference,
+                                    "authenticated" if account else "denied", utc_timestamp())
+        except IdentityError as error:
+            emit_authentication(logger, request_marker, None, error.outcome, utc_timestamp())
         if account is None:
+            if auth_mode == "oidc":
+                return respond("401 Unauthorized", page("Sign in", "<p>Authentication required.</p>", show_logout=False),
+                               extra=(("WWW-Authenticate", "Bearer"),))
             return respond("401 Unauthorized", page("Sign in", "<p>Use the local analyst credentials.</p>", show_logout=False),
                            extra=(("WWW-Authenticate", 'Basic realm="Circular workspace"'),))
         actor = account.role
@@ -336,6 +357,16 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         access_records = [history[0] for history in visible_histories.values()] if restricted else None
         source_ids = {revision["data"]["source_id"] for history in visible_histories.values() for revision in history}
         if method == "GET" and path == "/logout":
+            if auth_mode == "oidc":
+                try:
+                    identity_verifier.revoke(identity)
+                except IdentityError:
+                    return respond("503 Service Unavailable", page("Sign out unavailable",
+                        "<p>Identity sign-out is temporarily unavailable. Try again later.</p>", show_logout=False))
+                return respond("401 Unauthorized", page("Signed out",
+                    "<p>You have been signed out and this bearer credential has been revoked.</p>"
+                    '<p><a href="/">Return to workspace</a></p>', show_logout=False),
+                    extra=(("WWW-Authenticate", "Bearer"),))
             # HTTP Basic Auth has no standard logout; return 401 to prompt browser to clear credentials
             return respond("401 Unauthorized", page("Signed out",
                 "<p>You have been signed out. <strong>Close this browser tab</strong> "

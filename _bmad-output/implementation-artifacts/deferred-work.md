@@ -59,3 +59,9 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-2-1-migrate-transactional-workspace-data-safely.md`
   summary: Execute the managed AWS PostgreSQL migration, backup/restore rehearsal, and provider-native constraint drift audit.
   evidence: Local SQLite transfer, CI PostgreSQL 16 integration, readiness checks, and the operator runbook are complete; authorized AWS credentials and provider-owned backup/restore evidence are required before the controlled pilot.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-authenticate-users-through-hosted-identity.md`
+  summary: Prove live Cognito login, MFA, shared durable revocation across staging tasks, and production identity-boundary evidence.
+  evidence: The provider-neutral verifier, exact template pool/client bindings, fail-closed denylist behavior, and synthetic tests are complete; live multi-task evidence requires authorized staging resources and a shared durable operator-managed revocation store.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-1-authenticate-users-through-hosted-identity.md`
+  summary: Remove unused staging application/database secret materialization after the managed credential-rotation boundary is implemented.
+  evidence: Current staging preserves existing secret references for the deployment foundation; credential minimization and rotation belong to Epic 3 Story 3.4.

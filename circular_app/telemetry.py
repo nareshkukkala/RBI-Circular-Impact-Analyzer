@@ -10,6 +10,7 @@ MAX_REQUEST_ID_LENGTH = 64
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 SAFE_FIELDS = frozenset({
     "request_id", "method", "route", "status", "actor_outcome", "duration_ms", "outcome",
+    "identity_ref", "timestamp",
 })
 
 
@@ -64,4 +65,16 @@ def emit_request(logger, request_id_value, method, route, status, actor_outcome,
         status=status,
         actor_outcome=actor_outcome,
         duration_ms=round(duration_ms, 3),
+    )
+
+
+def emit_authentication(logger, request_id_value, identity_ref, outcome, timestamp):
+    """Emit only the safe fields allowed for an authentication event."""
+    emit(
+        logger,
+        "authentication.completed",
+        identity_ref=identity_ref or "unknown",
+        outcome=outcome,
+        request_id=request_id_value,
+        timestamp=timestamp,
     )
