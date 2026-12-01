@@ -10,7 +10,7 @@ MAX_REQUEST_ID_LENGTH = 64
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 SAFE_FIELDS = frozenset({
     "request_id", "method", "route", "status", "actor_outcome", "duration_ms", "outcome",
-    "identity_ref", "timestamp",
+    "identity_ref", "membership_id", "action", "timestamp",
 })
 
 

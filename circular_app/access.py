@@ -64,11 +64,19 @@ def authenticate(accounts, authorization):
 def authenticate_hosted(accounts, verifier, authorization):
     """Verify a hosted token, then resolve it to a configured named account."""
     identity = verifier.verify(authorization)
+    account = account_for_identity(accounts, identity)
+    if account is None:
+        raise IdentityError
+    return account, identity
+
+
+def account_for_identity(accounts, identity):
+    """Resolve a verified identity through the legacy development mapping."""
     subject_matches = [account for account in accounts if account.identity == identity.subject]
     if len(subject_matches) > 1:
         raise IdentityError
     if subject_matches:
-        return subject_matches[0], identity
+        return subject_matches[0]
     claim_matches = []
     for claim in ("username", "cognito:username"):
         value = identity.claims.get(claim)
@@ -76,7 +84,7 @@ def authenticate_hosted(accounts, verifier, authorization):
             claim_matches.extend(account for account in accounts if account.identity == value)
     unique_matches = {account.name: account for account in claim_matches}
     if len(unique_matches) == 1:
-        return next(iter(unique_matches.values())), identity
+        return next(iter(unique_matches.values()))
     if len(unique_matches) > 1:
         raise IdentityError
-    raise IdentityError
+    return None

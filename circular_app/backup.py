@@ -169,7 +169,7 @@ def _manifest(snapshot, snapshot_bytes, created_at):
     if len(identity) != 1 or not isinstance(identity[0].get("key"), str):
         raise BackupError("backup workspace identity is invalid")
     workspace_key = identity[0]["key"]
-    for table in ("assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill"):
+    for table in ("assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"):
         for row in tables.get(table, []):
             if row.get("workspace_key") != workspace_key:
                 raise BackupError("backup workspace ownership is invalid")

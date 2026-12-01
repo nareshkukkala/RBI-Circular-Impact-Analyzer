@@ -42,6 +42,13 @@ class VerifiedIdentity:
     claims: dict
 
 
+def stable_identity_reference(issuer, subject):
+    """Return the non-reversible identity reference used by application state."""
+    if not isinstance(issuer, str) or not isinstance(subject, str) or not issuer or not subject:
+        raise ValueError("issuer and subject are required")
+    return "oidc:" + hashlib.sha256(f"{issuer}|{subject}".encode("utf-8")).hexdigest()[:32]
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, response, code, msg, headers, newurl):
         return None
@@ -282,9 +289,7 @@ class HostedIdentityVerifier:
         if not valid_audience:
             raise IdentityError
 
-        identity_reference = "oidc:" + hashlib.sha256(
-            f"{issuer}|{subject}".encode("utf-8")
-        ).hexdigest()[:32]
+        identity_reference = stable_identity_reference(issuer, subject)
         if self._revocation_store.is_revoked(subject, identity_reference, token_id):
             raise IdentityError("revoked")
         return VerifiedIdentity(issuer, subject, identity_reference, claims)

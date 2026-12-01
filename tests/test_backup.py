@@ -7,6 +7,7 @@ import unittest
 
 from circular_app.artifacts import ArtifactScope, read_artifact, record_from_row
 from circular_app.backup import BackupError, create_backup, restore_backup
+from circular_app.memberships import MembershipStore
 from circular_app.sources import Store
 from circular_app.workflow import Workflow
 
@@ -23,10 +24,18 @@ class BackupTests(unittest.TestCase):
                 b"<h1>Backup fixture</h1><p>Evidence words for ownership approval export recovery verification.</p>",
             )
             workflow = Workflow(source)
+            memberships = MembershipStore(source)
+            membership = memberships.add(
+                "backup-user", "https://issuer.example", "analyst", None,
+                "oidc:operator", "Backup fixture membership", "backup-request",
+            )
             assessment = workflow.create(source_id, {
                 "entity": "bank-a", "product": "payments", "owner": "owner",
                 "classification": "material", "baseline": "baseline",
             }, "analyst")
+            membership = memberships.update(membership.id, "analyst", ["bank-a"], "oidc:operator", "Scope narrowed", "backup-update")
+            membership = memberships.deactivate(membership.id, "oidc:operator", "Temporary pause", "backup-deactivate")
+            membership = memberships.reactivate(membership.id, "oidc:operator", "Restored for drill", "backup-reactivate")
             with source.connect() as db:
                 row = db.execute("SELECT * FROM artifact WHERE source_id = ?", (source_id,)).fetchone()
                 original = read_artifact(source.artifact_store, record_from_row(row), ArtifactScope(source.workspace_key, "source-original", source_id=source_id))
@@ -38,6 +47,8 @@ class BackupTests(unittest.TestCase):
             self.assertEqual((bundle / "manifest.json").stat().st_mode & 0o777, 0o600)
             manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["table_counts"]["assessment_revision"], 1)
+            self.assertEqual(manifest["table_counts"]["workspace_membership"], 4)
+            self.assertEqual(manifest["table_counts"]["membership_audit"], 4)
             self.assertEqual(manifest["assessments"][0]["source_id"], source_id)
             restore_root = root / "restore-target"
             restore_root.mkdir()
@@ -47,10 +58,14 @@ class BackupTests(unittest.TestCase):
             with target.connect() as db:
                 source_row = db.execute("SELECT id, version, digest FROM source WHERE id = ?", (source_id,)).fetchone()
                 drill = db.execute("SELECT status, integrity, rpo_seconds, rto_seconds, operator_action FROM recovery_drill").fetchone()
+                restored_membership = db.execute("SELECT identity_ref, role FROM workspace_membership WHERE id = ?", (membership.id,)).fetchone()
+                restored_history = db.execute("SELECT COUNT(*) FROM workspace_membership WHERE identity_ref = ?", (membership.identity_ref,)).fetchone()[0]
             self.assertEqual(tuple(source_row), (source_id, 1, source.get(source_id)["digest"]))
             self.assertEqual(drill["status"], "succeeded")
             self.assertEqual(drill["integrity"], 1)
             self.assertEqual(drill["operator_action"], "quarterly_restore_drill")
+            self.assertEqual(tuple(restored_membership), (membership.identity_ref, "analyst"))
+            self.assertEqual(restored_history, 4)
             with target.connect() as db:
                 restored_row = db.execute("SELECT * FROM artifact WHERE source_id = ?", (source_id,)).fetchone()
             self.assertEqual(read_artifact(target.artifact_store, record_from_row(restored_row), ArtifactScope(target.workspace_key, "source-original", source_id=source_id)), original)

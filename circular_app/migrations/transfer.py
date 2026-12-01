@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import tempfile
@@ -17,6 +18,7 @@ from ..artifacts import ArtifactScope, LocalArtifactStore, artifact_key
 TRANSFER_TABLES = (
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
+    "workspace_membership", "membership_audit",
 )
 TRANSFER_COLUMNS = {
     "source": ("id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
@@ -29,6 +31,8 @@ TRANSFER_COLUMNS = {
     "retention_run": ("id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"),
     "retention_event": ("id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"),
     "recovery_drill": ("id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"),
+    "workspace_membership": ("id", "workspace_key", "identity_ref", "issuer", "role", "grants", "active", "version", "previous_id", "created_at", "updated_at", "actor_ref", "reason"),
+    "membership_audit": ("id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"),
 }
 DB_COLUMNS = {table: columns[:-1] if table == "artifact" else columns for table, columns in TRANSFER_COLUMNS.items()}
 PRIMARY_KEYS = {
@@ -42,7 +46,69 @@ PRIMARY_KEYS = {
     "retention_run": ("id",),
     "retention_event": ("id",),
     "recovery_drill": ("id",),
+    "workspace_membership": ("id",),
+    "membership_audit": ("id",),
 }
+MEMBERSHIP_IDENTITY = re.compile(r"oidc:[0-9a-f]{32}\Z")
+MEMBERSHIP_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
+MEMBERSHIP_ACTIONS = frozenset({"added", "updated", "deactivated", "reactivated", "legacy_bootstrap"})
+
+
+def _membership_text(value, maximum):
+    return isinstance(value, str) and 0 < len(value) <= maximum and not any(ord(char) < 32 for char in value)
+
+
+def _validate_membership_tables(tables, workspace_key):
+    rows = tables["workspace_membership"]
+    by_id = {}
+    for row in rows:
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["workspace_membership"]}
+        if (not isinstance(decoded["id"], int) or isinstance(decoded["id"], bool) or decoded["id"] <= 0
+                or decoded["workspace_key"] != workspace_key
+                or not isinstance(decoded["identity_ref"], str) or not MEMBERSHIP_IDENTITY.fullmatch(decoded["identity_ref"])
+                or not _membership_text(decoded["issuer"], 512)
+                or decoded["role"] not in MEMBERSHIP_ROLES
+                or decoded["active"] not in (0, 1)
+                or not isinstance(decoded["version"], int) or isinstance(decoded["version"], bool) or decoded["version"] < 1
+                or not _membership_text(decoded["actor_ref"], 256)
+                or not _membership_text(decoded["reason"], 2000)
+                or not _membership_text(decoded["created_at"], 128)
+                or not _membership_text(decoded["updated_at"], 128)):
+            raise MigrationError("transfer membership row is invalid")
+        if decoded["grants"] is not None:
+            try:
+                grants = json.loads(decoded["grants"])
+            except (TypeError, ValueError, UnicodeError) as exc:
+                raise MigrationError("transfer membership grants are invalid") from exc
+            if (not isinstance(grants, list) or not grants
+                    or any(not _membership_text(item, 300) for item in grants)
+                    or len(set(grants)) != len(grants)):
+                raise MigrationError("transfer membership grants are invalid")
+        if decoded["id"] in by_id:
+            raise MigrationError("transfer membership IDs are duplicated")
+        by_id[decoded["id"]] = decoded
+    for row in by_id.values():
+        previous_id = row["previous_id"]
+        if previous_id is not None:
+            previous = by_id.get(previous_id)
+            if (not isinstance(previous_id, int) or isinstance(previous_id, bool) or previous_id <= 0
+                    or previous is None or previous["identity_ref"] != row["identity_ref"]
+                    or previous["issuer"] != row["issuer"] or previous["version"] != row["version"] - 1):
+                raise MigrationError("transfer membership history is invalid")
+    audit_ids = set()
+    for row in tables["membership_audit"]:
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["membership_audit"]}
+        membership = by_id.get(decoded["membership_id"])
+        if (not isinstance(decoded["id"], int) or isinstance(decoded["id"], bool) or decoded["id"] <= 0
+                or decoded["id"] in audit_ids or decoded["workspace_key"] != workspace_key
+                or membership is None or decoded["identity_ref"] != membership["identity_ref"]
+                or decoded["issuer"] != membership["issuer"] or decoded["action"] not in MEMBERSHIP_ACTIONS
+                or not _membership_text(decoded["actor_ref"], 256)
+                or not _membership_text(decoded["reason"], 2000)
+                or not _membership_text(decoded["request_id"], 64)
+                or not _membership_text(decoded["created_at"], 128)):
+            raise MigrationError("transfer membership audit row is invalid")
+        audit_ids.add(decoded["id"])
 
 
 def _encode(value):
@@ -128,6 +194,8 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
         snapshot["schema_version"] = CURRENT_SCHEMA_VERSION
         snapshot["tables"] = dict(snapshot.get("tables") or {})
         snapshot["tables"].setdefault("recovery_drill", [])
+        snapshot["tables"].setdefault("workspace_membership", [])
+        snapshot["tables"].setdefault("membership_audit", [])
     elif snapshot.get("schema_version") != CURRENT_SCHEMA_VERSION:
         raise MigrationError("transfer schema version is unsupported")
     tables = snapshot.get("tables")
@@ -142,6 +210,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
             raise MigrationError("transfer workspace identity is invalid")
         target_identity = connection.execute("SELECT singleton, key FROM workspace_identity WHERE singleton = 1").fetchone()
         incoming_key = _decode(identity_rows[0]["key"])
+        _validate_membership_tables(tables, incoming_key)
         if target_identity and target_identity["key"] != incoming_key:
             populated = any(
                 connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()
@@ -162,7 +231,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                 if any(not isinstance(column, str) or not column.replace("_", "").isalnum() for column in columns):
                     raise MigrationError("transfer column is invalid")
                 decoded = {column: _decode(row[column]) for column in columns}
-                if table in {"assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill"} and decoded.get("workspace_key") != incoming_key:
+                if table in {"assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"} and decoded.get("workspace_key") != incoming_key:
                     raise MigrationError("transfer workspace ownership is invalid")
                 if table == "artifact":
                     if object_store is None or not isinstance(decoded["object_bytes"], bytes):
@@ -214,7 +283,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                     if not existing or any(existing[column] != decoded[column] for column in db_columns):
                         raise MigrationError("transfer conflicts with existing data")
         if dialect == "postgres":
-            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill"):
+            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"):
                 connection.execute(
                     "SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM " + table,
                     (table,),

@@ -17,9 +17,10 @@ from wsgiref.simple_server import make_server
 from .sources import MAX_BYTES, IntakeError, PublisherRefused, Store, fetch, publisher
 from .artifacts import ArtifactError, ArtifactScope, read_artifact, record_from_row
 from .workflow import Workflow, active_stories, linked_gap_ids
-from .access import Account, authenticate, authenticate_hosted, configured_accounts
+from .access import Account, account_for_identity, authenticate, configured_accounts
 from .catalog import Catalog
 from .pilot import Pilot
+from .memberships import MembershipError, MembershipStore
 from .inspection import source_view
 from . import workspace
 from .identity import IdentityError, utc_timestamp
@@ -30,6 +31,7 @@ _DEFAULT_RETENTION = object()
 REQUIRED_RUNTIME_TABLES = frozenset({
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
+    "workspace_membership", "membership_audit",
 })
 
 
@@ -264,6 +266,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
     else:
         audit_cutoff = audit_retention
     catalog, pilot = Catalog(store), Pilot(store)
+    memberships = MembershipStore(store)
     accounts = named_accounts or [
         Account(role, role, secret) for role, secret in {"analyst": password, **(reviewer_passwords or {})}.items()
     ]
@@ -275,6 +278,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
         account = None
         identity = None
+        membership = None
 
         def respond(status, body=b"", content_type="text/html; charset=utf-8", extra=(), inline_pdf=False):
             status_code = int(status.split(" ", 1)[0])
@@ -325,7 +329,18 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         authorization = env.get("HTTP_AUTHORIZATION", "")
         try:
             if auth_mode == "oidc":
-                account, identity = authenticate_hosted(accounts, identity_verifier, authorization)
+                identity = identity_verifier.verify(authorization)
+                membership = memberships.resolve(identity.identity_reference, identity.issuer)
+                if membership is None and memberships.has_history(identity.identity_reference):
+                    raise IdentityError
+                if membership is None:
+                    legacy_account = account_for_identity(accounts, identity)
+                    if legacy_account is None:
+                        raise IdentityError
+                    membership = memberships.bootstrap_legacy(identity, legacy_account, request_marker)
+                if membership is None:
+                    raise IdentityError
+                account = membership.as_account()
                 env["circular.identity"] = identity
                 env["circular.identity_reference"] = identity.identity_reference
                 emit_authentication(logger, request_marker, identity.identity_reference, "authenticated", utc_timestamp())
@@ -374,6 +389,64 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 '<p><a href="/">Return to workspace</a></p>', show_logout=False),
                 extra=(("WWW-Authenticate", 'Basic realm="Circular workspace"'),))
 
+        if path == "/settings/memberships":
+            if auth_mode != "oidc" or membership is None or not membership.is_workspace_admin:
+                return respond("404 Not Found")
+            if method == "GET":
+                return respond("200 OK", page("Workspace Settings", workspace.membership_settings(
+                    memberships.list_current(), csrf, audit_events=memberships.audit_events()), role=user_role))
+            if method == "POST":
+                try:
+                    fields = urlencoded(env, 12000)
+                except ValueError:
+                    return respond("400 Bad Request")
+                if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                    return respond("403 Forbidden")
+                actor_ref = identity.identity_reference
+                action = fields.get("action", "")
+                try:
+                    if action == "add":
+                        target_ref, issuer = memberships.normalize_identity(fields.get("identity", ""), fields.get("issuer", ""))
+                        if issuer != identity_verifier.config.issuer:
+                            raise MembershipError
+                        role = fields.get("role", "")
+                        entities = fields.get("entities", "") or None
+                        if target_ref == actor_ref and role != membership.role:
+                            raise MembershipError
+                        result = memberships.add(target_ref, issuer, role, entities, actor_ref, fields.get("reason", ""), request_marker)
+                    elif action == "update":
+                        if not re.fullmatch(r"[1-9][0-9]{0,18}", fields.get("membership_id", "")):
+                            raise MembershipError
+                        target_id = int(fields["membership_id"])
+                        current = next((item for item in memberships.list_current() if item.id == target_id), None)
+                        if current is None:
+                            raise MembershipError
+                        entities = fields.get("entities", "") or None
+                        if current.identity_ref == actor_ref and (fields.get("role", "") != current.role or entities is None and current.entities is not None):
+                            raise MembershipError
+                        result = memberships.update(target_id, fields.get("role", ""), entities, actor_ref, fields.get("reason", ""), request_marker)
+                    elif action in {"deactivate", "reactivate"}:
+                        if not re.fullmatch(r"[1-9][0-9]{0,18}", fields.get("membership_id", "")):
+                            raise MembershipError
+                        target_id = int(fields["membership_id"])
+                        current = next((item for item in memberships.list_current() if item.id == target_id), None)
+                        if current is None:
+                            raise MembershipError
+                        if action == "deactivate":
+                            result = memberships.deactivate(target_id, actor_ref, fields.get("reason", ""), request_marker)
+                        else:
+                            result = memberships.reactivate(target_id, actor_ref, fields.get("reason", ""), request_marker)
+                    else:
+                        raise MembershipError
+                except MembershipError:
+                    emit(logger, "membership.completed", identity_ref=actor_ref, action=action, outcome="denied",
+                         request_id=request_marker, timestamp=utc_timestamp())
+                    return respond("403 Forbidden", page("Workspace Settings", "<p>Membership change could not be applied.</p>", role=user_role))
+                emit(logger, "membership.completed", identity_ref=actor_ref, action=action, membership_id=result.id,
+                     outcome="updated",
+                     request_id=request_marker, timestamp=utc_timestamp())
+                return respond("303 See Other", extra=(("Location", "/settings/memberships"),))
+
         if restricted and path == "/":
             return respond("303 See Other", extra=(("Location", "/assessments"),))
         if method == "GET" and path == "/":
@@ -385,7 +458,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 return respond("400 Bad Request", page("Invalid filters", '<a href="/assessments">Reset filters</a>'))
             return respond("200 OK", page("Assessments", workspace.register(workflow, [source for source in store.list() if not restricted or source["id"] in source_ids],
                                                           actor, csrf, filters,
-                                                          records=access_records, catalog=catalog if not restricted else None), role=user_role))
+                                                          records=access_records, catalog=catalog if not restricted else None,
+                                                          membership_settings=auth_mode == "oidc" and membership.is_workspace_admin), role=user_role))
         if path in {"/catalog", "/catalog/profile", "/catalog/baseline", "/catalog/baseline_pdf", "/pilot"}:
             if restricted:
                 return respond("404 Not Found")
@@ -498,8 +572,15 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     if action == "submit":
                         history = workflow.history(identifier)
                         entity = history[0]["data"]["entity"] if history else ""
-                        if not any(candidate.name == fields.get("reviewer") and candidate.role == "compliance"
-                                   and candidate.permits(entity) for candidate in accounts):
+                        reviewer = fields.get("reviewer")
+                        if auth_mode == "oidc":
+                            reviewer_valid = any(candidate.identity_ref == reviewer and candidate.role == "compliance"
+                                                 and candidate.active and candidate.permits(entity)
+                                                 for candidate in memberships.list_current())
+                        else:
+                            reviewer_valid = any(candidate.name == reviewer and candidate.role == "compliance"
+                                                 and candidate.permits(entity) for candidate in accounts)
+                        if not reviewer_valid:
                             raise IntakeError("Assign a Compliance reviewer with access to this entity.")
                     if action == "revise":
                         fields.pop("profile_snapshot", None)

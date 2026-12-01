@@ -7,6 +7,7 @@ import unittest
 
 from circular_app.migrations.transfer import export_sqlite, import_snapshot
 from circular_app.artifacts import LocalArtifactStore
+from circular_app.memberships import MembershipStore
 from circular_app.pilot import Pilot
 from circular_app.sources import Store
 from circular_app.workflow import Workflow
@@ -59,6 +60,17 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 "classification": "medium", "baseline": "baseline",
             }, "analyst")
             self.assertEqual(workflow.history(assessment_id)[0]["assessment"], assessment_id)
+            memberships = MembershipStore(postgres)
+            membership = memberships.add(
+                "pg-user", "https://issuer.example", "analyst", None,
+                "oidc:operator", "PostgreSQL membership", "pg-add",
+            )
+            self.assertEqual(memberships.resolve(membership.identity_ref, membership.issuer).role, "analyst")
+            membership = memberships.update(membership.id, "compliance", ["bank"], "oidc:operator", "Promoted", "pg-update")
+            membership = memberships.deactivate(membership.id, "oidc:operator", "Paused", "pg-deactivate")
+            self.assertIsNone(memberships.resolve(membership.identity_ref, membership.issuer))
+            membership = memberships.reactivate(membership.id, "oidc:operator", "Restored", "pg-reactivate")
+            self.assertEqual(memberships.resolve(membership.identity_ref, membership.issuer).role, "compliance")
 
 
 if __name__ == "__main__":

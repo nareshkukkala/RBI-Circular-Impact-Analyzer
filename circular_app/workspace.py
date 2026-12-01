@@ -85,7 +85,7 @@ def register_link():
     return '<p><a href="/assessments">Open assessment workspace</a></p>'
 
 
-def register(flow, sources, actor, csrf, filters, records=None, catalog=None):
+def register(flow, sources, actor, csrf, filters, records=None, catalog=None, membership_settings=False):
     rows = []
     query = filters.get("q", "").casefold().strip()
     state = filters.get("state", "")
@@ -161,13 +161,78 @@ def register(flow, sources, actor, csrf, filters, records=None, catalog=None):
             create_form = create_form.replace('<label>Entity', "".join(selects) + '<label>Entity', 1)
         create = f"<section><h2>New assessment</h2>{create_form}</section>"
     metrics = "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in (flow.scorecard() if records is None else {"Visible assessments": len(records)}).items())
-    settings = ('<p><a href="/catalog">Profiles and baselines</a> · <a href="/pilot">Pilot scorecard</a></p>'
+    settings = ('<p><a href="/catalog">Profiles and baselines</a> · <a href="/pilot">Pilot scorecard</a>'
+                + (' · <a href="/settings/memberships">Workspace Settings</a>' if membership_settings else '')
+                + '</p>'
                 if records is None else "")
     return (f'<p>Workspace role <strong>{escape(actor)}</strong></p>{settings}'
 
             f'<section>{search}{table}</section>{create}'
             f'<section><h2>Local workflow counts</h2><dl>{metrics}</dl>'
             '<p>Benchmark and time-savings metrics require pilot data.</p></section>')
+
+
+def membership_settings(memberships, csrf, error="", audit_events=()):
+    """Render the administrative membership surface without exposing raw claims."""
+    alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
+    rows = []
+    for item in memberships:
+        grants = "Workspace-wide" if item.entities is None else ", ".join(sorted(item.entities))
+        action = "deactivate" if item.active else "reactivate"
+        button = "Deactivate" if item.active else "Reactivate"
+        rows.append(
+            f'<tr><td>{item.id}</td><td><code>{escape(item.identity_ref)}</code></td>'
+            f'<td>{escape(item.issuer)}</td><td>{escape(item.role)}</td><td>{escape(grants)}</td>'
+            f'<td>{"Active" if item.active else "Inactive"}</td><td>{item.version}</td><td>'
+            f'<form method="post" action="/settings/memberships" style="display:inline">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            f'<input type="hidden" name="action" value="{action}">'
+            f'<input type="hidden" name="membership_id" value="{item.id}">'
+            f'<input name="reason" required maxlength="2000" placeholder="Reason" aria-label="Reason for {action}">'
+            f'<button>{button}</button></form></td></tr>'
+        )
+    role_options = "".join(f'<option value="{role}">{role.capitalize()}</option>' for role in ("analyst", "compliance", "product", "audit"))
+    table = (
+        '<div class="table"><table><thead><tr><th>ID</th><th>Identity reference</th><th>Issuer</th>'
+        '<th>Role</th><th>Grants</th><th>State</th><th>Version</th><th>Action</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>' if rows else '<p>No memberships have been assigned.</p>'
+    )
+    audits = "".join(
+        f'<tr><td>{row["id"]}</td><td>{escape(row["action"])}</td><td>{row["membership_id"]}</td>'
+        f'<td><code>{escape(row["identity_ref"])}</code></td><td>{escape(row["actor_ref"])}</td>'
+        f'<td>{escape(row["reason"])}</td><td>{escape(row["created_at"])}</td></tr>'
+        for row in audit_events
+    )
+    audit_table = (
+        '<div class="table"><table><thead><tr><th>Event</th><th>Action</th><th>Membership</th>'
+        '<th>Identity reference</th><th>Actor</th><th>Reason</th><th>Created</th></tr></thead>'
+        f'<tbody>{audits}</tbody></table></div>' if audits else '<p>No membership audit events yet.</p>'
+    )
+    return (
+        '<p><a href="/assessments">Back to assessments</a></p>' + alert +
+        '<section><h2>Current memberships</h2>' + table + '</section>'
+        '<section><h2>Membership audit history</h2>' + audit_table + '</section>'
+        '<section><h2>Add pre-created Cognito identity</h2>'
+        '<p class="muted">Enter a Cognito subject or an existing stable identity reference. Leave entity grants blank for workspace-wide access.</p>'
+        '<form method="post" action="/settings/memberships">'
+        f'<input type="hidden" name="token" value="{escape(csrf)}">'
+        '<input type="hidden" name="action" value="add">'
+        '<label>Identity or stable reference<input name="identity" required maxlength="256"></label>'
+        '<label>Issuer<input name="issuer" required maxlength="512" placeholder="https://cognito-idp.ap-south-1.amazonaws.com/..." ></label>'
+        f'<label>Role<select name="role">{role_options}</select></label>'
+        '<label>Entity grants<input name="entities" maxlength="3000" placeholder="Payments, Lending"></label>'
+        '<label>Reason<textarea name="reason" required maxlength="2000" rows="3"></textarea></label>'
+        '<button>Add membership</button></form></section>'
+        '<section><h2>Update membership grants</h2>'
+        '<form method="post" action="/settings/memberships">'
+        f'<input type="hidden" name="token" value="{escape(csrf)}">'
+        '<input type="hidden" name="action" value="update">'
+        '<label>Membership ID<input name="membership_id" required inputmode="numeric"></label>'
+        f'<label>Role<select name="role">{role_options}</select></label>'
+        '<label>Entity grants<input name="entities" maxlength="3000" placeholder="Leave blank for workspace-wide"></label>'
+        '<label>Reason<textarea name="reason" required maxlength="2000" rows="3"></textarea></label>'
+        '<button>Update grants</button></form></section>'
+    )
 
 
 def record_list(rows, dataset=""):
