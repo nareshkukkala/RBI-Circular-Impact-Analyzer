@@ -76,6 +76,10 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertIn("/health/ready", web["ContainerDefinitions"][0]["HealthCheck"]["Command"][-1])
         self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
         self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
+        for task in (web, worker):
+            environment = {item["Name"]: item["Value"] for item in task["ContainerDefinitions"][0]["Environment"]}
+            self.assertEqual(environment["RBI_ARTIFACT_BUCKET"], {"Ref": "StagingBucket"})
+            self.assertEqual(environment["RBI_ARTIFACT_KMS_KEY_ID"], {"Fn::GetAtt": ["StagingKey", "Arn"]})
         self.assertNotIn("RBI_STAGING_ACCOUNTS_JSON", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
 
     def test_task_permissions_and_egress_are_staging_scoped(self):
@@ -90,6 +94,7 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertIn("StagingBucket", json.dumps(statements))
         self.assertIn("StagingQueue", json.dumps(statements))
         self.assertIn("StagingKey", json.dumps(statements))
+        self.assertNotIn("s3:DeleteObject", json.dumps(statements))
 
     def test_runbook_requires_preview_and_documents_safe_probes(self):
         runbook = (ROOT / "deployment" / "staging" / "RUNBOOK.md").read_text(encoding="utf-8")
@@ -103,6 +108,8 @@ class StagingDeploymentTests(unittest.TestCase):
             "Cross-environment reads and writes are denied",
             "delete-stack",
             "never record credentials",
+            "RBI_ARTIFACT_BUCKET",
+            "RBI_ARTIFACT_KMS_KEY_ID",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected.lower(), runbook.lower())

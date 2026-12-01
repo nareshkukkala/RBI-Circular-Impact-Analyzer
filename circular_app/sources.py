@@ -16,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .artifacts import ArtifactScope, LocalArtifactStore, record_artifact
 from .migrations import apply_migrations, schema_ready
 
 HOSTS = {
@@ -258,13 +259,52 @@ def parse_publication(raw, media):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, artifact_store=None):
         self.path = path
         self.dialect = "sqlite"
+        self.artifact_store = artifact_store or LocalArtifactStore(Path(path).with_name("artifacts"))
         apply_migrations(self.connect, self.dialect)
         database_path = Path(self.path)
         if database_path.is_file():
             database_path.chmod(0o600)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (sha256(str(database_path).encode()).hexdigest()[:32],))
+            self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+        self._backfill_artifacts()
+
+    def _backfill_artifacts(self):
+        """Protect pre-object-store source rows before serving the workspace."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT * FROM source ORDER BY id").fetchall()
+            for source in rows:
+                original = db.execute(
+                    "SELECT 1 FROM artifact WHERE source_id = ? AND artifact_type = 'source-original' LIMIT 1",
+                    (source["id"],),
+                ).fetchone()
+                if not original:
+                    record_artifact(
+                        db,
+                        self.artifact_store,
+                        ArtifactScope(self.workspace_key, "source-original", source_id=source["id"]),
+                        source["raw"],
+                        source["content_type"],
+                        {"kind": "source-original", "source_id": source["id"], "source_version": source["version"], "publisher": source["publisher"], "backfilled": True},
+                    )
+                if source["body_text"]:
+                    parsed = db.execute(
+                        "SELECT 1 FROM artifact WHERE source_id = ? AND artifact_type = 'source-parsed' LIMIT 1",
+                        (source["id"],),
+                    ).fetchone()
+                    if not parsed:
+                        record_artifact(
+                            db,
+                            self.artifact_store,
+                            ArtifactScope(self.workspace_key, "source-parsed", source_id=source["id"]),
+                            source["body_text"].encode("utf-8"),
+                            "text/plain; charset=utf-8",
+                            {"kind": "source-parsed", "source_id": source["id"], "source_version": source["version"], "status": source["parse_status"], "backfilled": True},
+                        )
 
     def link_supplied_url(self, source_id, url):
         publisher(url)
@@ -324,6 +364,14 @@ class Store:
             cursor = db.execute(insert_sql, (issuer, source_url, final_url, version, media, digest, raw, document.title,
                                               document.reference, document.publication_date, document.text, document.status))
             identifier = cursor.fetchone()[0] if self.dialect == "postgres" else cursor.lastrowid
+            record_artifact(
+                db,
+                self.artifact_store,
+                ArtifactScope(self.workspace_key, "source-original", source_id=identifier),
+                raw,
+                media,
+                {"kind": "source-original", "source_id": identifier, "source_version": version, "publisher": issuer},
+            )
             return identifier, True
 
     def extract_pdf(self, source_id):
@@ -353,6 +401,14 @@ class Store:
                     publication_date = COALESCE(publication_date, ?)
                 WHERE id = ? AND body_text = ''
             """, (body, status, title, reference, date, source_id))
+            record_artifact(
+                db,
+                self.artifact_store,
+                ArtifactScope(self.workspace_key, "source-parsed", source_id=source_id),
+                body.encode("utf-8"),
+                "text/plain; charset=utf-8",
+                {"kind": "source-parsed", "source_id": source_id, "source_version": source["version"], "status": status},
+            )
         return True
 
     def get(self, source_id):

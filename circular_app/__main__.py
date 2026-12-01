@@ -15,6 +15,7 @@ from urllib.parse import parse_qs
 from wsgiref.simple_server import make_server
 
 from .sources import MAX_BYTES, IntakeError, PublisherRefused, Store, fetch, publisher
+from .artifacts import ArtifactError, ArtifactScope, read_artifact, record_from_row
 from .workflow import Workflow, active_stories, linked_gap_ids
 from .access import Account, authenticate, configured_accounts
 from .catalog import Catalog
@@ -27,7 +28,7 @@ from .telemetry import emit, emit_request, request_id
 _DEFAULT_RETENTION = object()
 REQUIRED_RUNTIME_TABLES = frozenset({
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
-    "catalog_revision", "pilot_observation",
+    "catalog_revision", "pilot_observation", "artifact",
 })
 
 
@@ -539,6 +540,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 issuer = publisher(url)
                 final_url, media, raw = retrieve(url)
                 source_id, created = store.save(url, final_url, issuer, media, raw)
+            except ArtifactError:
+                return respond("503 Service Unavailable", register(store, csrf, "Document storage is temporarily unavailable.", url))
             except PublisherRefused as exc:
                 return respond("422 Unprocessable Entity",
                                register(store, csrf, str(exc), url, store.saved_sources_for_url(url)))
@@ -556,6 +559,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     store.link_supplied_url(source_id, supplied_url)
             except PermissionError:
                 return respond("403 Forbidden", page("Upload unavailable", "<p>Reload the register and try again.</p>", role=user_role))
+            except ArtifactError:
+                return respond("503 Service Unavailable", register(store, csrf, "Document storage is temporarily unavailable."))
             except IntakeError as exc:
                 return respond("422 Unprocessable Entity", register(store, csrf, str(exc)))
             suffix = "" if created else "?duplicate=1"
@@ -577,20 +582,35 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     return respond("303 See Other", extra=(("Location", f"/sources/{source_id}"),))
             except IntakeError as exc:
                 return respond("422 Unprocessable Entity", details(store.get(source_id), False, csrf, str(exc), store.supplied_urls(source_id)))
+            except ArtifactError:
+                return respond("503 Service Unavailable", details(store.get(source_id), False, csrf, "Document storage is temporarily unavailable.", store.supplied_urls(source_id)))
         match = re.fullmatch(r"/sources/([0-9]{1,18})(/original|/preview)?", path)
         if method == "GET" and match:
             if restricted and int(match[1]) not in source_ids:
                 return respond("404 Not Found")
             source = store.get(int(match[1]))
             if source:
+                with closing(store.connect()) as db:
+                    artifact_row = db.execute(
+                        "SELECT * FROM artifact WHERE source_id = ? AND artifact_type = 'source-original' ORDER BY id DESC LIMIT 1",
+                        (source["id"],),
+                    ).fetchone()
+                if artifact_row:
+                    try:
+                        artifact = record_from_row(artifact_row)
+                        original = read_artifact(store.artifact_store, artifact, ArtifactScope(store.workspace_key, "source-original", source_id=source["id"]))
+                    except ArtifactError:
+                        return respond("503 Service Unavailable")
+                else:
+                    return respond("503 Service Unavailable")
                 if match[2] == "/preview":
                     if source["content_type"] != "application/pdf":
                         return respond("404 Not Found")
-                    return respond("200 OK", source["raw"], "application/pdf",
+                    return respond("200 OK", original, "application/pdf",
                                    extra=(("Content-Disposition", "inline"),), inline_pdf=True)
                 if match[2] == "/original":
                     extension = "pdf" if source["content_type"] == "application/pdf" else "html"
-                    return respond("200 OK", source["raw"], "application/octet-stream",
+                    return respond("200 OK", original, "application/octet-stream",
                                    extra=(("Content-Disposition", f'attachment; filename="source-{source["id"]}.{extension}"'),))
                 return respond("200 OK", details(source, env.get("QUERY_STRING") == "duplicate=1", csrf,
                                                  supplied_urls=store.supplied_urls(source["id"])))

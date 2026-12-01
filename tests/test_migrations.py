@@ -30,7 +30,7 @@ class MigrationTests(unittest.TestCase):
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 versions = [(row[0], row[1]) for row in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
             self.assertTrue(REQUIRED_TABLES.issubset(tables))
-            self.assertEqual(versions, [(1, "initial_transactional_schema")])
+            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata")])
             self.assertTrue(store.schema_ready())
 
     def test_migration_retry_is_idempotent_and_legacy_rows_survive(self):
@@ -54,8 +54,10 @@ class MigrationTests(unittest.TestCase):
             with store.connect() as db:
                 row = db.execute("SELECT publisher, digest, raw FROM source").fetchone()
                 versions = db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
+                artifacts = db.execute("SELECT artifact_type, size FROM artifact ORDER BY artifact_type").fetchall()
             self.assertEqual((row["publisher"], row["digest"], row["raw"]), ("RBI", "d" * 64, b"raw"))
-            self.assertEqual(versions, 1)
+            self.assertEqual(versions, 2)
+            self.assertEqual([(item["artifact_type"], item["size"]) for item in artifacts], [("source-original", 3), ("source-parsed", 4)])
             self.assertTrue(store.schema_ready())
 
     def test_supported_upgrade_preserves_all_transactional_owner_records(self):
@@ -115,7 +117,7 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(payload["schema_version"], CURRENT_SCHEMA_VERSION)
             target_path = root / "target.sqlite3"
             target = Store(target_path)
-            import_snapshot(snapshot, target.connect, "sqlite")
+            import_snapshot(snapshot, target.connect, "sqlite", target.artifact_store)
             with target.connect() as db:
                 row = db.execute("SELECT id, digest, raw FROM source WHERE id = ?", (source_id,)).fetchone()
             self.assertEqual(row["id"], source_id)
@@ -137,7 +139,7 @@ class MigrationTests(unittest.TestCase):
             target = Store(target_path)
             target.save("https://rbi.org.in/a", "https://rbi.org.in/a", "RBI", "text/html", b"different")
             with self.assertRaises(MigrationError):
-                import_snapshot(snapshot, target.connect, "sqlite")
+                import_snapshot(snapshot, target.connect, "sqlite", target.artifact_store)
 
     def test_schema_mismatch_is_not_ready(self):
         with TemporaryDirectory() as temp:

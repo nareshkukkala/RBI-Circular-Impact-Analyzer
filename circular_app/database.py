@@ -1,5 +1,7 @@
 """Managed PostgreSQL adapter with a small compatibility boundary for owner modules."""
 
+from contextlib import closing
+from hashlib import sha256
 import re
 
 from .migrations import apply_migrations, schema_ready
@@ -111,11 +113,16 @@ class PostgresConnection:
 class PostgresStore(Store):
     """Store implementation for a PostgreSQL URL supplied by managed secrets."""
 
-    def __init__(self, url, connector=None):
+    def __init__(self, url, connector=None, artifact_store=None):
         self.path = url
         self.dialect = "postgres"
         self._connector = connector
+        self.artifact_store = artifact_store
         apply_migrations(self.connect, self.dialect)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (sha256(url.encode()).hexdigest()[:32],))
+            self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+        self._backfill_artifacts()
 
     def connect(self):
         if self._connector is None:

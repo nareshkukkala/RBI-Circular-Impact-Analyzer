@@ -27,12 +27,15 @@ def main(argv=None):
             if args.sqlite is not None or args.export_snapshot:
                 raise MigrationError("choose one database target and export only from SQLite")
             from ..database import PostgresStore
+            from ..artifacts import S3ArtifactStore
 
-            store = PostgresStore(database_url)
+            bucket = os.environ.get("RBI_ARTIFACT_BUCKET", "")
+            artifact_store = S3ArtifactStore(bucket, os.environ.get("RBI_ARTIFACT_KMS_KEY_ID")) if bucket else None
+            store = PostgresStore(database_url, artifact_store=artifact_store)
             if args.validate_only and not store.schema_ready():
                 raise MigrationError("transactional schema is not ready")
             if args.import_snapshot:
-                import_snapshot(args.import_snapshot, store.connect, "postgres")
+                import_snapshot(args.import_snapshot, store.connect, "postgres", store.artifact_store)
         else:
             if args.sqlite is None or not args.sqlite.is_absolute():
                 raise MigrationError("an absolute --sqlite path or RBI_DATABASE_URL is required")
@@ -46,7 +49,7 @@ def main(argv=None):
                 if args.export_snapshot:
                     export_sqlite(args.sqlite, args.export_snapshot)
                 if args.import_snapshot:
-                    import_snapshot(args.import_snapshot, store.connect, "sqlite")
+                    import_snapshot(args.import_snapshot, store.connect, "sqlite", store.artifact_store)
         print("MIGRATIONS_OK")
         return 0
     except MigrationError as exc:

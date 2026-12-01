@@ -88,6 +88,18 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
                 RuntimeConfig.from_env(dict(values, RBI_DATABASE_URL=invalid))
 
+    def test_object_storage_configuration_is_preserved_and_validated(self):
+        values = self.config(RBI_ARTIFACT_BUCKET="rbi-staging-artifacts", RBI_ARTIFACT_KMS_KEY_ID="arn:aws:kms:ap-south-1:111122223333:key/test")
+        config = RuntimeConfig.from_env(values)
+        self.assertEqual(config.artifact_bucket, "rbi-staging-artifacts")
+        self.assertEqual(config.artifact_kms_key_id, values["RBI_ARTIFACT_KMS_KEY_ID"])
+        with self.assertRaises(ConfigurationError):
+            RuntimeConfig.from_env(dict(values, RBI_ARTIFACT_BUCKET="bucket with spaces"))
+        with self.assertRaises(ConfigurationError):
+            RuntimeConfig.from_env(dict(values, RBI_ARTIFACT_KMS_KEY_ID=""))
+        with self.assertRaises(ConfigurationError):
+            RuntimeConfig.from_env(dict(values, RBI_ARTIFACT_KMS_KEY_ID="not-an-arn"))
+
     def test_health_probes_are_unauthenticated_and_safe(self):
         app = self.make_app()
         for path, marker in (("/health/live", b'"ok"'), ("/health/ready", b'"ready"')):

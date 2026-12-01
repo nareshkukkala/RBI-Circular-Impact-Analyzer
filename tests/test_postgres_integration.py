@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from circular_app.migrations.transfer import export_sqlite, import_snapshot
+from circular_app.artifacts import LocalArtifactStore
 from circular_app.pilot import Pilot
 from circular_app.sources import Store
 from circular_app.workflow import Workflow
@@ -37,8 +38,8 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             snapshot = root / "transfer.json"
             export_sqlite(sqlite_path, snapshot)
 
-            postgres = PostgresStore(self.url)
-            import_snapshot(snapshot, postgres.connect, "postgres")
+            postgres = PostgresStore(self.url, artifact_store=LocalArtifactStore(root / "postgres-objects"))
+            import_snapshot(snapshot, postgres.connect, "postgres", postgres.artifact_store)
             self.assertTrue(postgres.schema_ready())
             self.assertEqual(postgres.get(source_id)["digest"], sqlite_store.get(source_id)["digest"])
 

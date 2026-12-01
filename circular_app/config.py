@@ -21,6 +21,8 @@ class RuntimeConfig:
     accounts_file: Path
     retention_days: int | None = None
     database_url: str | None = None
+    artifact_bucket: str | None = None
+    artifact_kms_key_id: str | None = None
 
     @property
     def database_path(self):
@@ -44,7 +46,15 @@ class RuntimeConfig:
                 raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.") from exc
             if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname or any(char.isspace() for char in database_url):
                 raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.")
-        return cls(data_dir, accounts_file, int(raw_retention) if raw_retention else None, database_url or None)
+        artifact_bucket = env.get("RBI_ARTIFACT_BUCKET", "").strip() or None
+        artifact_kms_key_id = env.get("RBI_ARTIFACT_KMS_KEY_ID", "").strip() or None
+        if artifact_bucket and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])?", artifact_bucket):
+            raise ConfigurationError("RBI_ARTIFACT_BUCKET must be a valid object-storage bucket name.")
+        if bool(artifact_bucket) != bool(artifact_kms_key_id):
+            raise ConfigurationError("RBI_ARTIFACT_BUCKET and RBI_ARTIFACT_KMS_KEY_ID must be configured together.")
+        if artifact_kms_key_id and not re.fullmatch(r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+", artifact_kms_key_id):
+            raise ConfigurationError("RBI_ARTIFACT_KMS_KEY_ID must be a customer-managed KMS key ARN.")
+        return cls(data_dir, accounts_file, int(raw_retention) if raw_retention else None, database_url or None, artifact_bucket, artifact_kms_key_id)
 
     @staticmethod
     def _directory(value, name):

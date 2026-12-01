@@ -62,7 +62,7 @@ python -m pip install --no-deps --no-build-isolation .
 python -m pip wheel --no-deps --no-build-isolation . --wheel-dir dist
 ```
 
-The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs Gunicorn 27.0.1 plus the pinned PostgreSQL 3.3.9 driver/binary wheels; do not add runtime dependencies without pinning and hashing them.
+The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs Gunicorn, the pinned PostgreSQL driver, and the pinned S3 SDK/binary dependencies; do not add runtime dependencies without pinning and hashing them.
 
 
 ## Release verification
@@ -103,14 +103,16 @@ The same callable is used to run the production server:
 export RBI_DATA_DIR=/srv/rbi-circular-impact-analyzer
 export RBI_ACCOUNTS_FILE=/etc/rbi-circular-impact-analyzer/accounts.json
 export RBI_AUDIT_RETENTION_DAYS=30 # optional, 1–9999
+export RBI_ARTIFACT_BUCKET=rbi-analyzer-staging-example
+export RBI_ARTIFACT_KMS_KEY_ID=arn:aws:kms:ap-south-1:111122223333:key/example
 gunicorn circular_app.wsgi:app
 ```
 
-`RBI_DATA_DIR` must be an existing absolute directory and `RBI_ACCOUNTS_FILE` an existing absolute JSON file in the named-account format above. Invalid paths, accounts, or retention settings fail startup without generating or printing credentials. The production boundary initializes `workspace.sqlite3` in the data directory and emits JSON request events without request bodies, document text, passwords, or provider tokens.
+`RBI_DATA_DIR` must be an existing absolute directory and `RBI_ACCOUNTS_FILE` an existing absolute JSON file in the named-account format above. When `RBI_ARTIFACT_BUCKET` is set, originals and parsed artifacts use private encrypted versioned object storage; otherwise local development uses a mode-0700 artifact root. Invalid paths, accounts, storage configuration, or retention settings fail startup without generating or printing credentials. The production boundary initializes `workspace.sqlite3` in the data directory and emits JSON request events without request bodies, document text, passwords, or provider tokens.
 
 ## Transactional database migrations
 
-Production uses the managed PostgreSQL 16 path represented by staging; local development remains SQLite. The versioned migration runner owns the complete transactional schema and records its applied version before readiness succeeds. See the [migration runbook](./deployment/migrations/RUNBOOK.md) for apply, validate, backup, and SQLite-to-PostgreSQL transfer procedures. Do not enable traffic after a partial migration or repair one by dropping tables.
+Production uses the managed PostgreSQL 16 and private versioned object-storage paths represented by staging; local development remains SQLite with a protected local artifact root. The versioned migration runner owns the complete transactional schema and records its applied version before readiness succeeds. See the [migration runbook](./deployment/migrations/RUNBOOK.md) for apply, validate, backup, and SQLite-to-PostgreSQL transfer procedures. Do not enable traffic after a partial migration or repair one by dropping tables.
 
 Terminate TLS at an approved reverse proxy or managed ingress before this WSGI server. Do not expose Gunicorn directly to an untrusted network; HTTP Basic credentials and workspace traffic must stay on encrypted transport.
 

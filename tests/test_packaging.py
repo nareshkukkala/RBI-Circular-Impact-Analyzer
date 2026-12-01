@@ -27,7 +27,7 @@ class PackagingContractTests(unittest.TestCase):
         self.assertIsNotNone(dependency_block)
         self.assertEqual(
             re.findall(r'"([^"]+)"', dependency_block.group(1)),
-            ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9"],
+            ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9", "boto3==1.44.16", "botocore==1.44.16", "jmespath==1.1.0", "s3transfer==0.19.3", "python-dateutil==2.9.0.post0", "six==1.17.0", "urllib3==2.8.0", "typing-extensions==4.15.0"],
         )
         self.assertIn('requires = ["setuptools==84.1.0", "wheel==0.46.2"]', metadata)
 
@@ -38,9 +38,17 @@ class PackagingContractTests(unittest.TestCase):
             "gunicorn==27.0.1 --hash=sha256:378b26b9a38adcf4592f28828233c1716acc55e833ea06bf48719782efaa0d10",
             "psycopg==3.3.9 --hash=sha256:d2d7d04a1ce6dab4f5b27316bea3b52585cafa2f2d631e5b09dd69823f5c26f6",
             "psycopg-binary==3.3.9 --hash=sha256:b36b1f1488843301af90a25b135dd4373a9835c4df185e564f14e6565220c353 --hash=sha256:0953c1b94c73f97efce5b8fb1dad85cf5e4085b94902e439e27e6805ebc8be99 --hash=sha256:a99f0b9a19ed7a56bf5d6776456b8f15f5364db8853b0f5d184db394a45c391d --hash=sha256:180e4a99904d7a77f826fbb6dd16834bb3313675d8a6f055e39742fda00c33dc --hash=sha256:509affcdeeafd86077bdf037aa40e809989b935708e902613cd67f317c55fec6",
+            "boto3==1.44.16 --hash=sha256:2cb7e76959733cdf5cc00feaf8de11c97d53e70a33bfdcb10f10ab46d9fa0a7b",
+            "botocore==1.44.16 --hash=sha256:ce4214fde5f76d3a154284cd9476c31cbaf36d744215bfde31b2b0a5fbcce385",
+            "jmespath==1.1.0 --hash=sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64",
+            "s3transfer==0.19.3 --hash=sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553",
+            "python-dateutil==2.9.0.post0 --hash=sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427",
+            "six==1.17.0 --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274",
+            "urllib3==2.8.0 --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3",
+            "typing-extensions==4.15.0 --hash=sha256:f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548",
         ])
         metadata = self.read("pyproject.toml")
-        project_dependencies = ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9"]
+        project_dependencies = ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9", "boto3==1.44.16", "botocore==1.44.16", "jmespath==1.1.0", "s3transfer==0.19.3", "python-dateutil==2.9.0.post0", "six==1.17.0", "urllib3==2.8.0", "typing-extensions==4.15.0"]
         self.assertEqual(
             [line.split("==", 1)[0] for line in self.requirement_lines(production)],
             [dependency.split("==", 1)[0] for dependency in project_dependencies],
