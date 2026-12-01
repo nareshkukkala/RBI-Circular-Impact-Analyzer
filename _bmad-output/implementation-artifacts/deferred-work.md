@@ -56,3 +56,6 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-1-4-verify-releases-and-recover-through-rollback.md`
   summary: Add release-time secret scanning for arbitrary high-entropy values in external rollback parameter documents.
   evidence: The validator allowlists CloudFormation parameter names, requires scalar values, rejects newline injection, and rejects sensitive key names, but arbitrary secret literals still require a dedicated release security scanner and provider-side review.
+- source_spec: `_bmad-output/implementation-artifacts/spec-2-1-migrate-transactional-workspace-data-safely.md`
+  summary: Execute the managed AWS PostgreSQL migration, backup/restore rehearsal, and provider-native constraint drift audit.
+  evidence: Local SQLite transfer, CI PostgreSQL 16 integration, readiness checks, and the operator runbook are complete; authorized AWS credentials and provider-owned backup/restore evidence are required before the controlled pilot.

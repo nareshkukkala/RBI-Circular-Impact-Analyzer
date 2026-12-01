@@ -1,0 +1,247 @@
+"""Versioned transactional schema migrations for local and managed databases."""
+
+from contextlib import closing
+from dataclasses import dataclass
+
+
+CURRENT_SCHEMA_VERSION = 1
+REQUIRED_TABLES = frozenset({
+    "schema_migrations", "source", "supplied_source_link", "workspace_identity",
+    "assessment_revision", "catalog_revision", "pilot_observation",
+})
+REQUIRED_COLUMNS = {
+    "schema_migrations": {"version", "name", "applied_at"},
+    "source": {"id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"},
+    "supplied_source_link": {"source_id", "url"},
+    "workspace_identity": {"singleton", "key"},
+    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created"},
+    "catalog_revision": {"kind", "id", "version", "payload", "original", "actor", "created"},
+    "pilot_observation": {"id", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "actor", "recorded_at"},
+}
+REQUIRED_INDEXES = {
+    "source": {"source_final_url_idx"},
+    "assessment_revision": {"assessment_created_idx"},
+    "catalog_revision": {"catalog_kind_id_idx"},
+}
+
+
+class MigrationError(RuntimeError):
+    """The database cannot be safely migrated or validated."""
+
+    code = "MIGRATION_FAILED"
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    statements: tuple[str, ...]
+
+
+SQLITE_MIGRATION = Migration(
+    1,
+    "initial_transactional_schema",
+    (
+        """CREATE TABLE IF NOT EXISTS source (
+            id INTEGER PRIMARY KEY,
+            publisher TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            final_url TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            content_type TEXT NOT NULL,
+            digest TEXT NOT NULL UNIQUE,
+            raw BLOB NOT NULL,
+            title TEXT,
+            reference TEXT,
+            publication_date TEXT,
+            body_text TEXT NOT NULL,
+            parse_status TEXT NOT NULL,
+            imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (final_url, version)
+        )""",
+        """CREATE TABLE IF NOT EXISTS supplied_source_link (
+            source_id INTEGER NOT NULL REFERENCES source(id),
+            url TEXT NOT NULL,
+            PRIMARY KEY (source_id, url)
+        )""",
+        """CREATE TABLE IF NOT EXISTS workspace_identity (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            key TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS assessment_revision (
+            assessment INTEGER NOT NULL,
+            revision INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            event TEXT NOT NULL,
+            created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (assessment, revision)
+        )""",
+        """CREATE TABLE IF NOT EXISTS catalog_revision (
+            kind TEXT NOT NULL CHECK (kind IN ('profile', 'baseline')),
+            id INTEGER NOT NULL,
+            version INTEGER NOT NULL,
+            payload TEXT NOT NULL,
+            original BLOB,
+            actor TEXT NOT NULL,
+            created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (kind, id, version)
+        )""",
+        """CREATE TABLE IF NOT EXISTS pilot_observation (
+            id INTEGER PRIMARY KEY,
+            benchmark TEXT NOT NULL,
+            segment TEXT NOT NULL,
+            issuer TEXT NOT NULL,
+            quality TEXT NOT NULL,
+            track TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            blocker TEXT NOT NULL,
+            numerator INTEGER,
+            denominator INTEGER,
+            manual_seconds REAL,
+            assisted_seconds REAL,
+            source_pages INTEGER,
+            baseline_pages INTEGER,
+            actor TEXT NOT NULL,
+            recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (benchmark, segment, issuer, quality, track, metric, blocker)
+        )""",
+        "CREATE INDEX IF NOT EXISTS source_final_url_idx ON source(final_url)",
+        "CREATE INDEX IF NOT EXISTS assessment_created_idx ON assessment_revision(created)",
+        "CREATE INDEX IF NOT EXISTS catalog_kind_id_idx ON catalog_revision(kind, id)",
+    ),
+)
+
+
+POSTGRES_MIGRATION = Migration(
+    1,
+    "initial_transactional_schema",
+    tuple(statement.replace("BLOB", "BYTEA").replace(
+        "imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP", "imported_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+    ).replace(
+        "created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP", "created TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+    ).replace(
+        "recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP", "recorded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP"
+    ).replace(
+        "id INTEGER PRIMARY KEY,", "id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,"
+    ).replace(
+        "id INTEGER PRIMARY KEY\n", "id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY\n"
+    ) for statement in SQLITE_MIGRATION.statements),
+)
+
+
+def _execute(connection, statement, params=()):
+    return connection.execute(statement, params)
+
+
+def _close(connection):
+    close = getattr(connection, "close", None)
+    if close:
+        close()
+
+
+def _rollback(connection):
+    rollback = getattr(connection, "rollback", None)
+    if rollback:
+        rollback()
+
+
+def _commit(connection):
+    commit = getattr(connection, "commit", None)
+    if commit:
+        commit()
+
+
+def _dialect_migration(dialect):
+    if dialect == "sqlite":
+        return SQLITE_MIGRATION
+    if dialect == "postgres":
+        return POSTGRES_MIGRATION
+    raise MigrationError("unsupported database dialect")
+
+
+def apply_migrations(connect, dialect="sqlite"):
+    """Apply every immutable migration and return the current version."""
+    migration = _dialect_migration(dialect)
+    connection = None
+    try:
+        connection = connect()
+        _execute(connection, "BEGIN")
+        _execute(connection, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        applied = {row[0] for row in _execute(connection, "SELECT version FROM schema_migrations ORDER BY version").fetchall()}
+        for version, name, statements in ((migration.version, migration.name, migration.statements),):
+            if version in applied:
+                continue
+            for statement in statements:
+                _execute(connection, statement)
+            _execute(connection, "INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (version, name))
+        version_now, missing = _schema_status(connection, dialect)
+        if version_now != CURRENT_SCHEMA_VERSION or missing:
+            raise MigrationError("database schema is incomplete")
+        _commit(connection)
+        return migration.version
+    except Exception as exc:
+        if connection is not None:
+            _rollback(connection)
+        if isinstance(exc, MigrationError):
+            raise
+        raise MigrationError("database migration failed") from exc
+    finally:
+        if connection is not None:
+            _close(connection)
+
+
+def _schema_status(connection, dialect):
+    """Return `(version, missing_tables)` without changing the database."""
+    _dialect_migration(dialect)
+    try:
+        if dialect == "sqlite":
+            tables = {row[0] for row in _execute(connection, "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            columns = {
+                table: {row[1] for row in _execute(connection, f'PRAGMA table_info("{table}")').fetchall()}
+                for table in tables & REQUIRED_TABLES
+            }
+            indexes = {
+                table: {row[1] for row in _execute(connection, f'PRAGMA index_list("{table}")').fetchall()}
+                for table in tables & REQUIRED_INDEXES.keys()
+            }
+        else:
+            tables = {row[0] for row in _execute(connection, "SELECT table_name FROM information_schema.tables WHERE table_schema='public'").fetchall()}
+            columns = {}
+            indexes = {}
+            for table in tables & REQUIRED_TABLES:
+                columns[table] = {row[0] for row in _execute(connection, "SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=%s", (table,)).fetchall()}
+            for table in tables & REQUIRED_INDEXES.keys():
+                indexes[table] = {row[0] for row in _execute(connection, "SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename=%s", (table,)).fetchall()}
+        if "schema_migrations" not in tables:
+            return 0, REQUIRED_TABLES
+        history = _execute(connection, "SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
+        version = history[0] if history else 0
+        missing = set(REQUIRED_TABLES - tables)
+        missing.update(table for table, required in REQUIRED_COLUMNS.items() if table in tables and not required.issubset(columns.get(table, set())))
+        missing.update(f"{table}.{index}" for table, required in REQUIRED_INDEXES.items() for index in required if index not in indexes.get(table, set()))
+        if history and history[0] == CURRENT_SCHEMA_VERSION and history[1] != _dialect_migration(dialect).name:
+            missing.add("schema_migrations.name")
+        return version, missing
+    except Exception as exc:
+        raise MigrationError("database schema validation failed") from exc
+
+
+def schema_status(connect, dialect="sqlite"):
+    connection = None
+    try:
+        connection = connect()
+        return _schema_status(connection, dialect)
+    finally:
+        if connection is not None:
+            _close(connection)
+
+
+def schema_ready(connect, dialect="sqlite"):
+    version, missing = schema_status(connect, dialect)
+    return version == CURRENT_SCHEMA_VERSION and not missing
+
+
+def migration_statements(dialect="sqlite"):
+    """Expose immutable statements for inspection and migration tests."""
+    return _dialect_migration(dialect).statements

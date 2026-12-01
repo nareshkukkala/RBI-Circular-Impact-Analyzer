@@ -49,17 +49,6 @@ class Workflow:
     def __init__(self, store):
         self.store = store
         with closing(store.connect()) as db, db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS workspace_identity (
-                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1), key TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS assessment_revision (
-                    assessment INTEGER NOT NULL, revision INTEGER NOT NULL,
-                    payload TEXT NOT NULL, actor TEXT NOT NULL,
-                    event TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (assessment, revision)
-                );
-            """)
             db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (token_hex(16),))
             self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
 

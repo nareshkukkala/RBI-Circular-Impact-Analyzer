@@ -2,6 +2,7 @@
 
 from .access import configured_accounts
 from .config import ConfigurationError, RuntimeConfig
+from .database import PostgresStore
 from .__main__ import application
 from .sources import Store
 from .telemetry import configure_logging
@@ -15,7 +16,11 @@ def create_app(env=None, store_factory=Store, application_factory=application):
     except (OSError, ValueError, TypeError, UnicodeError) as exc:
         raise ConfigurationError("RBI_ACCOUNTS_FILE does not contain valid named accounts.") from exc
     try:
-        store = store_factory(config.database_path)
+        store_path = config.database_url or config.database_path
+        if store_factory is Store and config.database_url:
+            store = PostgresStore(store_path)
+        else:
+            store = store_factory(store_path)
     except Exception as exc:
         raise ConfigurationError("RBI_DATA_DIR could not initialize the workspace database.") from exc
     return application_factory(

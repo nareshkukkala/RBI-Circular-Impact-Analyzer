@@ -62,7 +62,7 @@ python -m pip install --no-deps --no-build-isolation .
 python -m pip wheel --no-deps --no-build-isolation . --wheel-dir dist
 ```
 
-The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs exactly Gunicorn 27.0.1 from its published universal wheel; do not add runtime dependencies without pinning and hashing them.
+The package metadata rejects Python versions below 3.10 or at least 3.14. The production lock installs Gunicorn 27.0.1 plus the pinned PostgreSQL 3.3.9 driver/binary wheels; do not add runtime dependencies without pinning and hashing them.
 
 
 ## Release verification
@@ -107,6 +107,10 @@ gunicorn circular_app.wsgi:app
 ```
 
 `RBI_DATA_DIR` must be an existing absolute directory and `RBI_ACCOUNTS_FILE` an existing absolute JSON file in the named-account format above. Invalid paths, accounts, or retention settings fail startup without generating or printing credentials. The production boundary initializes `workspace.sqlite3` in the data directory and emits JSON request events without request bodies, document text, passwords, or provider tokens.
+
+## Transactional database migrations
+
+Production uses the managed PostgreSQL 16 path represented by staging; local development remains SQLite. The versioned migration runner owns the complete transactional schema and records its applied version before readiness succeeds. See the [migration runbook](./deployment/migrations/RUNBOOK.md) for apply, validate, backup, and SQLite-to-PostgreSQL transfer procedures. Do not enable traffic after a partial migration or repair one by dropping tables.
 
 Terminate TLS at an approved reverse proxy or managed ingress before this WSGI server. Do not expose Gunicorn directly to an untrusted network; HTTP Basic credentials and workspace traffic must stay on encrypted transport.
 

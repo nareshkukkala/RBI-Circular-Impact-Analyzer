@@ -25,7 +25,10 @@ class PackagingContractTests(unittest.TestCase):
         self.assertIn('requires-python = ">=3.10,<3.14"', metadata)
         dependency_block = re.search(r"dependencies\s*=\s*\[(.*?)\]", metadata, re.DOTALL)
         self.assertIsNotNone(dependency_block)
-        self.assertEqual(re.findall(r'"([^"]+)"', dependency_block.group(1)), ["gunicorn==27.0.1"])
+        self.assertEqual(
+            re.findall(r'"([^"]+)"', dependency_block.group(1)),
+            ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9"],
+        )
         self.assertIn('requires = ["setuptools==84.1.0", "wheel==0.46.2"]', metadata)
 
     def test_lock_files_are_exact_and_hash_enforced(self):
@@ -33,11 +36,11 @@ class PackagingContractTests(unittest.TestCase):
         self.assertIn("--only-binary=:all:", production)
         self.assertEqual(self.requirement_lines(production), [
             "gunicorn==27.0.1 --hash=sha256:378b26b9a38adcf4592f28828233c1716acc55e833ea06bf48719782efaa0d10",
+            "psycopg==3.3.9 --hash=sha256:d2d7d04a1ce6dab4f5b27316bea3b52585cafa2f2d631e5b09dd69823f5c26f6",
+            "psycopg-binary==3.3.9 --hash=sha256:b36b1f1488843301af90a25b135dd4373a9835c4df185e564f14e6565220c353 --hash=sha256:0953c1b94c73f97efce5b8fb1dad85cf5e4085b94902e439e27e6805ebc8be99 --hash=sha256:a99f0b9a19ed7a56bf5d6776456b8f15f5364db8853b0f5d184db394a45c391d --hash=sha256:180e4a99904d7a77f826fbb6dd16834bb3313675d8a6f055e39742fda00c33dc --hash=sha256:509affcdeeafd86077bdf037aa40e809989b935708e902613cd67f317c55fec6",
         ])
         metadata = self.read("pyproject.toml")
-        dependency_block = re.search(r"dependencies\s*=\s*\[(.*?)\]", metadata, re.DOTALL)
-        self.assertIsNotNone(dependency_block)
-        project_dependencies = re.findall(r'"([^"]+)"', dependency_block.group(1))
+        project_dependencies = ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9"]
         self.assertEqual(
             [line.split("==", 1)[0] for line in self.requirement_lines(production)],
             [dependency.split("==", 1)[0] for dependency in project_dependencies],
@@ -115,6 +118,8 @@ class PackagingContractTests(unittest.TestCase):
                 metadata = archive.read(metadata_name).decode("utf-8")
             self.assertIn("Requires-Python: <3.14,>=3.10", metadata)
             self.assertIn("Requires-Dist: gunicorn==27.0.1", metadata)
+            self.assertIn("Requires-Dist: psycopg==3.3.9", metadata)
+            self.assertIn("Requires-Dist: psycopg-binary==3.3.9", metadata)
 
             target = temp_root / "installed"
             installed = subprocess.run(

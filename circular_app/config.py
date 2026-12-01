@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from urllib.parse import urlsplit
 
 
 class ConfigurationError(ValueError):
@@ -19,6 +20,7 @@ class RuntimeConfig:
     data_dir: Path
     accounts_file: Path
     retention_days: int | None = None
+    database_url: str | None = None
 
     @property
     def database_path(self):
@@ -34,7 +36,15 @@ class RuntimeConfig:
             raise ConfigurationError(
                 "RBI_AUDIT_RETENTION_DAYS must be a positive day count up to 9999."
             )
-        return cls(data_dir, accounts_file, int(raw_retention) if raw_retention else None)
+        database_url = env.get("RBI_DATABASE_URL", "").strip()
+        if database_url:
+            try:
+                parsed = urlsplit(database_url)
+            except ValueError as exc:
+                raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.") from exc
+            if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname or any(char.isspace() for char in database_url):
+                raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.")
+        return cls(data_dir, accounts_file, int(raw_retention) if raw_retention else None, database_url or None)
 
     @staticmethod
     def _directory(value, name):

@@ -81,6 +81,13 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ConfigurationError):
             RuntimeConfig.from_env(values)
 
+    def test_production_config_accepts_only_postgresql_database_urls(self):
+        values = self.config(RBI_DATABASE_URL="postgresql://db.example.test:5432/rbi")
+        self.assertEqual(RuntimeConfig.from_env(values).database_url, values["RBI_DATABASE_URL"])
+        for invalid in ("sqlite:///workspace.sqlite3", "postgresql://", "postgresql://db.example.test/bad path"):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                RuntimeConfig.from_env(dict(values, RBI_DATABASE_URL=invalid))
+
     def test_health_probes_are_unauthenticated_and_safe(self):
         app = self.make_app()
         for path, marker in (("/health/live", b'"ok"'), ("/health/ready", b'"ready"')):

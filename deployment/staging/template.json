@@ -59,7 +59,7 @@
     },
     "StagingDatabaseSecretArn": {
       "Type": "String",
-      "Description": "Existing staging-only database secret ARN containing username and password JSON keys.",
+      "Description": "Existing staging-only database secret ARN containing username, password, and a PostgreSQL URL JSON key named url.",
       "AllowedPattern": "^arn:aws:secretsmanager:ap-south-1:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$",
       "NoEcho": true
     },
@@ -337,7 +337,7 @@
           "Command": ["python", "-m", "circular_app.staging_entrypoint", "gunicorn", "--bind", "0.0.0:8000", "--workers", "2", "circular_app.wsgi:app"],
           "PortMappings": [{"ContainerPort": 8000, "Protocol": "tcp"}],
           "Environment": [{"Name": "RBI_ENVIRONMENT", "Value": {"Ref": "StagingEnvironmentMarker"}}, {"Name": "RBI_PROCESS_ROLE", "Value": "web"}, {"Name": "RBI_DATA_DIR", "Value": "/tmp/rbi-staging-data"}, {"Name": "RBI_AUDIT_RETENTION_DAYS", "Value": "30"}, {"Name": "RBI_JIRA_ENABLED", "Value": "0"}, {"Name": "RBI_STAGING_ACCOUNT_ID", "Value": {"Ref": "StagingAccountId"}}, {"Name": "RBI_PRODUCTION_ACCOUNT_ID", "Value": {"Ref": "ProductionAccountId"}}, {"Name": "RBI_STAGING_ORIGIN", "Value": {"Ref": "StagingOrigin"}}, {"Name": "RBI_PRODUCTION_ORIGIN", "Value": {"Ref": "ProductionOrigin"}}, {"Name": "RBI_STAGING_DATA_BUCKET", "Value": {"Ref": "StagingBucket"}}, {"Name": "RBI_STAGING_QUEUE_URL", "Value": {"Ref": "StagingQueue"}}, {"Name": "RBI_DATABASE_HOST", "Value": {"Fn::GetAtt": ["StagingDatabase", "Endpoint.Address"]}}],
-          "Secrets": [{"Name": "RBI_STAGING_APP_SECRET_ARN", "ValueFrom": {"Ref": "StagingAppSecretArn"}}, {"Name": "RBI_STAGING_DATABASE_SECRET_ARN", "ValueFrom": {"Ref": "StagingDatabaseSecretArn"}}, {"Name": "RBI_STAGING_OIDC_SECRET_ARN", "ValueFrom": {"Ref": "StagingOidcSecretArn"}}],
+          "Secrets": [{"Name": "RBI_STAGING_APP_SECRET_ARN", "ValueFrom": {"Ref": "StagingAppSecretArn"}}, {"Name": "RBI_STAGING_DATABASE_SECRET_ARN", "ValueFrom": {"Ref": "StagingDatabaseSecretArn"}}, {"Name": "RBI_DATABASE_URL", "ValueFrom": {"Fn::Sub": "${StagingDatabaseSecretArn}:url::"}}, {"Name": "RBI_STAGING_OIDC_SECRET_ARN", "ValueFrom": {"Ref": "StagingOidcSecretArn"}}],
           "LogConfiguration": {"LogDriver": "awslogs", "Options": {"awslogs-group": {"Ref": "StagingLogGroup"}, "awslogs-region": {"Ref": "AWS::Region"}, "awslogs-stream-prefix": "web"}},
           "HealthCheck": {"Command": ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"], "Interval": 30, "Timeout": 5, "Retries": 3, "StartPeriod": 30}
         }]
@@ -353,7 +353,7 @@
           "Name": "worker", "Image": {"Ref": "ArtifactImageUri"}, "Essential": true,
           "Command": {"Ref": "WorkerCommand"},
           "Environment": [{"Name": "RBI_ENVIRONMENT", "Value": {"Ref": "StagingEnvironmentMarker"}}, {"Name": "RBI_PROCESS_ROLE", "Value": "worker"}, {"Name": "RBI_STAGING_ACCOUNT_ID", "Value": {"Ref": "StagingAccountId"}}, {"Name": "RBI_PRODUCTION_ACCOUNT_ID", "Value": {"Ref": "ProductionAccountId"}}, {"Name": "RBI_STAGING_DATA_BUCKET", "Value": {"Ref": "StagingBucket"}}, {"Name": "RBI_STAGING_QUEUE_URL", "Value": {"Ref": "StagingQueue"}}, {"Name": "RBI_DATABASE_HOST", "Value": {"Fn::GetAtt": ["StagingDatabase", "Endpoint.Address"]}}],
-          "Secrets": [{"Name": "RBI_STAGING_APP_SECRET_ARN", "ValueFrom": {"Ref": "StagingAppSecretArn"}}, {"Name": "RBI_STAGING_ACCOUNTS_JSON", "ValueFrom": {"Ref": "StagingAccountsSecretArn"}}, {"Name": "RBI_STAGING_DATABASE_SECRET_ARN", "ValueFrom": {"Ref": "StagingDatabaseSecretArn"}}, {"Name": "RBI_STAGING_OIDC_SECRET_ARN", "ValueFrom": {"Ref": "StagingOidcSecretArn"}}],
+          "Secrets": [{"Name": "RBI_STAGING_APP_SECRET_ARN", "ValueFrom": {"Ref": "StagingAppSecretArn"}}, {"Name": "RBI_STAGING_DATABASE_SECRET_ARN", "ValueFrom": {"Ref": "StagingDatabaseSecretArn"}}, {"Name": "RBI_DATABASE_URL", "ValueFrom": {"Fn::Sub": "${StagingDatabaseSecretArn}:url::"}}, {"Name": "RBI_STAGING_OIDC_SECRET_ARN", "ValueFrom": {"Ref": "StagingOidcSecretArn"}}],
           "LogConfiguration": {"LogDriver": "awslogs", "Options": {"awslogs-group": {"Ref": "StagingLogGroup"}, "awslogs-region": {"Ref": "AWS::Region"}, "awslogs-stream-prefix": "worker"}}
         }]
       }

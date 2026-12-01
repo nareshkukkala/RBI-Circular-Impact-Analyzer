@@ -115,19 +115,6 @@ def decode(row):
 class Catalog:
     def __init__(self, store):
         self.store = store
-        with closing(self.store.connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS catalog_revision (
-                    kind TEXT NOT NULL CHECK (kind IN ('profile', 'baseline')),
-                    id INTEGER NOT NULL,
-                    version INTEGER NOT NULL,
-                    payload TEXT NOT NULL,
-                    original BLOB,
-                    actor TEXT NOT NULL,
-                    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (kind, id, version)
-                )
-            """)
 
     def save(self, kind, fields, actor, record_id=None, expected=None, identity=None):
         if kind not in KINDS:

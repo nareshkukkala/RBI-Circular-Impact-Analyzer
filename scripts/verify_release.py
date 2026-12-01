@@ -31,6 +31,8 @@ ALLOWED_LOCK_OPTIONS = frozenset({"--only-binary=:all:"})
 EXPECTED_LOCK_LINES = {
     "requirements-prod.lock": (
         "gunicorn==27.0.1 --hash=sha256:378b26b9a38adcf4592f28828233c1716acc55e833ea06bf48719782efaa0d10",
+        "psycopg==3.3.9 --hash=sha256:d2d7d04a1ce6dab4f5b27316bea3b52585cafa2f2d631e5b09dd69823f5c26f6",
+        "psycopg-binary==3.3.9 --hash=sha256:b36b1f1488843301af90a25b135dd4373a9835c4df185e564f14e6565220c353 --hash=sha256:0953c1b94c73f97efce5b8fb1dad85cf5e4085b94902e439e27e6805ebc8be99 --hash=sha256:a99f0b9a19ed7a56bf5d6776456b8f15f5364db8853b0f5d184db394a45c391d --hash=sha256:180e4a99904d7a77f826fbb6dd16834bb3313675d8a6f055e39742fda00c33dc --hash=sha256:509affcdeeafd86077bdf037aa40e809989b935708e902613cd67f317c55fec6",
     ),
     "requirements-build.lock": (
         "setuptools==84.1.0 --hash=sha256:5231689c6ac8156cd155cfb98c3fd6fb252c3e7e9bd3d78b64d3c55f132624c9",
@@ -168,6 +170,9 @@ def verify_ci_contract():
         "python -m pip install --require-hashes -r requirements-build.lock",
         "python -m pip install --require-hashes -r requirements-prod.lock",
         "tests.test_release",
+        "postgres:16",
+        "tests.test_postgres_integration",
+        "RBI_TEST_POSTGRES_URL",
         "python -m unittest discover -s tests",
         "compileall",
         "scripts/verify_release.py",

@@ -297,15 +297,19 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             return respond("200 OK", b'{"status":"ok"}\n', "application/json; charset=utf-8")
         if method == "GET" and path == "/health/ready":
             try:
-                if not Path(store.path).is_file():
-                    raise sqlite3.OperationalError("database file is missing")
-                with closing(store.connect()) as db:
-                    db.execute("SELECT 1").fetchone()
-                    tables = {row[0] for row in db.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
-                    )}
-                    if not REQUIRED_RUNTIME_TABLES.issubset(tables):
+                if hasattr(store, "schema_ready"):
+                    if not store.schema_ready():
                         raise sqlite3.OperationalError("required schema is unavailable")
+                else:
+                    if not Path(store.path).is_file():
+                        raise sqlite3.OperationalError("database file is missing")
+                    with closing(store.connect()) as db:
+                        db.execute("SELECT 1").fetchone()
+                        tables = {row[0] for row in db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )}
+                        if not REQUIRED_RUNTIME_TABLES.issubset(tables):
+                            raise sqlite3.OperationalError("required schema is unavailable")
             except Exception:
                 emit(logger, "readiness.failed", request_id=request_marker, outcome="unavailable")
                 return respond("503 Service Unavailable", b'{"status":"unavailable"}\n',

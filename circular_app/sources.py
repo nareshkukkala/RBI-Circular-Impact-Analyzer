@@ -9,12 +9,14 @@ import re
 from queue import Empty, SimpleQueue
 import socket
 import sqlite3
+from pathlib import Path
 from time import monotonic
 from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from .migrations import apply_migrations, schema_ready
 
 HOSTS = {
     "rbi.org.in": "RBI",
@@ -258,35 +260,11 @@ def parse_publication(raw, media):
 class Store:
     def __init__(self, path):
         self.path = path
-        with closing(self.connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS source (
-                    id INTEGER PRIMARY KEY,
-                    publisher TEXT NOT NULL,
-                    source_url TEXT NOT NULL,
-                    final_url TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    content_type TEXT NOT NULL,
-                    digest TEXT NOT NULL UNIQUE,
-                    raw BLOB NOT NULL,
-                    title TEXT,
-                    reference TEXT,
-                    publication_date TEXT,
-                    body_text TEXT NOT NULL,
-                    parse_status TEXT NOT NULL,
-                    imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE (final_url, version)
-                )
-            """)
-
-        with closing(self.connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS supplied_source_link (
-                    source_id INTEGER NOT NULL REFERENCES source(id),
-                    url TEXT NOT NULL,
-                    PRIMARY KEY (source_id, url)
-                )
-            """)
+        self.dialect = "sqlite"
+        apply_migrations(self.connect, self.dialect)
+        database_path = Path(self.path)
+        if database_path.is_file():
+            database_path.chmod(0o600)
 
     def link_supplied_url(self, source_id, url):
         publisher(url)
@@ -321,6 +299,9 @@ class Store:
         db.row_factory = sqlite3.Row
         return db
 
+    def schema_ready(self):
+        return Path(self.path).is_file() and schema_ready(self.connect, self.dialect)
+
     def save(self, source_url, final_url, issuer, media, raw):
         document = parse_publication(raw, media)
         digest = sha256(raw).hexdigest()
@@ -333,13 +314,17 @@ class Store:
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM source WHERE final_url = ?",
                 (final_url,),
             ).fetchone()
-            cursor = db.execute("""
+            insert_sql = """
                 INSERT INTO source (publisher, source_url, final_url, version, content_type,
                                     digest, raw, title, reference, publication_date, body_text, parse_status)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (issuer, source_url, final_url, version, media, digest, raw, document.title,
-                  document.reference, document.publication_date, document.text, document.status))
-            return cursor.lastrowid, True
+            """
+            if self.dialect == "postgres":
+                insert_sql += " RETURNING id"
+            cursor = db.execute(insert_sql, (issuer, source_url, final_url, version, media, digest, raw, document.title,
+                                              document.reference, document.publication_date, document.text, document.status))
+            identifier = cursor.fetchone()[0] if self.dialect == "postgres" else cursor.lastrowid
+            return identifier, True
 
     def extract_pdf(self, source_id):
         from .pdf import first_page_metadata, format_pdf_pages, read_pdf

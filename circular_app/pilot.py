@@ -38,28 +38,6 @@ _CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
 class Pilot:
     def __init__(self, store):
         self.store = store
-        with closing(store.connect()) as db, db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS pilot_observation (
-                    id INTEGER PRIMARY KEY,
-                    benchmark TEXT NOT NULL,
-                    segment TEXT NOT NULL,
-                    issuer TEXT NOT NULL,
-                    quality TEXT NOT NULL,
-                    track TEXT NOT NULL,
-                    metric TEXT NOT NULL,
-                    blocker TEXT NOT NULL,
-                    numerator INTEGER,
-                    denominator INTEGER,
-                    manual_seconds REAL,
-                    assisted_seconds REAL,
-                    source_pages INTEGER,
-                    baseline_pages INTEGER,
-                    actor TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    UNIQUE (benchmark, segment, issuer, quality, track, metric, blocker)
-                )
-            """)
 
     def record(self, fields, actor, identity=None):
         if actor not in {"compliance", "product"}:
@@ -93,16 +71,19 @@ class Pilot:
                     raise IntakeError("Record positive source and baseline page counts.")
 
         with closing(self.store.connect()) as db, db:
-            cursor = db.execute("""
+            insert_sql = """
                 INSERT OR IGNORE INTO pilot_observation
                     (benchmark, segment, issuer, quality, track, metric, blocker,
                     numerator, denominator, manual_seconds, assisted_seconds, source_pages, baseline_pages, actor)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (benchmark, segment, issuer, quality, track, metric, blocker,
-                  numerator, denominator, manual, assisted, source_pages, baseline_pages, identity or actor))
+            """
+            if getattr(self.store, "dialect", "sqlite") == "postgres":
+                insert_sql += " RETURNING id"
+            cursor = db.execute(insert_sql, (benchmark, segment, issuer, quality, track, metric, blocker,
+                                              numerator, denominator, manual, assisted, source_pages, baseline_pages, identity or actor))
             if cursor.rowcount != 1:
                 raise IntakeError("This benchmark already has an observation for the selected measure and segment.")
-            return cursor.lastrowid
+            return cursor.fetchone()[0] if getattr(self.store, "dialect", "sqlite") == "postgres" else cursor.lastrowid
 
     def entries(self):
         with closing(self.store.connect()) as db:

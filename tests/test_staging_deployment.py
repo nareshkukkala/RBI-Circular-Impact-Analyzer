@@ -74,6 +74,9 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertEqual(self.resources["HttpRedirectListener"]["Properties"]["DefaultActions"][0]["Type"], "redirect")
         self.assertIn("/health/ready", self.resources["WebTargetGroup"]["Properties"]["HealthCheckPath"])
         self.assertIn("/health/ready", web["ContainerDefinitions"][0]["HealthCheck"]["Command"][-1])
+        self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
+        self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
+        self.assertNotIn("RBI_STAGING_ACCOUNTS_JSON", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
 
     def test_task_permissions_and_egress_are_staging_scoped(self):
         for security_group in ("AlbSecurityGroup", "ServiceSecurityGroup", "DatabaseSecurityGroup", "EndpointSecurityGroup"):

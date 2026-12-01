@@ -12,7 +12,7 @@ This runbook describes the controlled staging boundary for the RBI Circular Impa
   ```
 
 - Build the Story 1.2 image and pass its immutable ECR digest as `ArtifactImageUri`. Do not pass a mutable tag.
-- Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. Pass only their ARNs; never put secret values in this repository or a parameter file.
+- Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. Pass only their ARNs; never put secret values in this repository or a parameter file.
 - Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
 - Supply the approved worker command explicitly. This template has no worker default because the durable worker is delivered by Epic 4.
 
