@@ -1,0 +1,78 @@
+# STATUS DEFINITIONS:
+# ==================
+# Epic Status:
+#   - backlog: Epic not yet started
+#   - in-progress: Epic actively being worked on
+#   - done: All stories in epic completed
+
+# Story Status:
+#   - backlog: Story only exists in epic file
+#   - ready-for-dev: Story file created, ready for development
+#   - in-progress: Developer actively working on implementation
+#   - review: Implementation complete, ready for review
+#   - done: Story completed
+
+# Retrospective Status:
+#   - optional: Can be completed but not required
+#   - done: Retrospective has been completed
+
+# Action Item Status:
+#   - open: Committed during a retrospective, not yet addressed
+#   - in-progress: Actively being worked on
+#   - done: Completed
+
+# WORKFLOW NOTES:
+# ===============
+# - Epic transitions to 'in-progress' automatically when its first story starts (via build's sprint sync)
+# - Stories can be worked in parallel if team capacity allows
+# - Developer typically creates the next story after the previous one is 'done' to incorporate learnings
+# - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
+# - Retrospective appends its action items to action_items; the status view surfaces open ones
+generated: 12-01-2026 00:00
+last_updated: 12-01-2026 00:00
+project: RBI Circular Impact Analyzer — Phase 2 Production Pilot
+project_key: NOKEY
+tracking_system: file-system
+story_location: _bmad-output/implementation-artifacts
+development_status:
+  epic-1: backlog
+  1-1-record-the-production-platform-contract: backlog
+  1-2-package-and-pin-the-production-runtime: backlog
+  1-3-deploy-an-isolated-staging-environment: backlog
+  1-4-verify-releases-and-recover-through-rollback: backlog
+  epic-1-retrospective: optional
+
+  epic-2: backlog
+  2-1-migrate-transactional-workspace-data-safely: backlog
+  2-2-store-document-artifacts-in-protected-object-storage: backlog
+  2-3-apply-retention-and-purge-policies: backlog
+  2-4-back-up-and-restore-a-workspace: backlog
+  epic-2-retrospective: optional
+
+  epic-3: backlog
+  3-1-authenticate-users-through-hosted-identity: backlog
+  3-2-manage-workspace-memberships-and-grants: backlog
+  3-3-enforce-isolation-across-application-and-background-access: backlog
+  3-4-manage-secrets-and-credential-rotation: backlog
+  epic-3-retrospective: optional
+
+  epic-4: backlog
+  4-1-submit-and-track-durable-processing-jobs: backlog
+  4-2-retry-failed-stages-without-losing-reviewed-work: backlog
+  4-3-keep-parser-and-model-processing-evidence-safe: backlog
+  4-4-monitor-processing-health-and-performance: backlog
+  epic-4-retrospective: optional
+
+  epic-5: backlog
+  5-1-configure-and-validate-a-jira-sandbox-connection: backlog
+  5-2-preview-and-validate-the-jira-field-mapping: backlog
+  5-3-dispatch-approved-stories-idempotently: backlog
+  5-4-reconcile-uncertain-jira-outcomes-safely: backlog
+  epic-5-retrospective: optional
+
+  epic-6: backlog
+  6-1-validate-representative-regulatory-scenarios: backlog
+  6-2-complete-security-isolation-and-audit-acceptance: backlog
+  6-3-verify-recovery-and-pilot-performance-targets: backlog
+  6-4-approve-and-operate-the-controlled-pilot-release: backlog
+  epic-6-retrospective: optional
