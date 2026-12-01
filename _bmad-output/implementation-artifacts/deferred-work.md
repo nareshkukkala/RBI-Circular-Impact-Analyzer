@@ -17,3 +17,18 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-production-runtime-hardening.md`
   summary: Add schema migrations, backup/restore drills, purge execution, and disaster-recovery controls.
   evidence: Readiness now rejects missing or incomplete SQLite state, but lifecycle and recovery operations were explicitly split from this runtime slice.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-1-record-the-production-platform-contract.md`
+  summary: Define hosted-identity membership mapping, session/logout behavior, role claims, and deprovisioning.
+  evidence: Story 1.1 records the hosted OIDC boundary and provider/policy gap; identity behavior belongs to Epic 3.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-1-record-the-production-platform-contract.md`
+  summary: Define queue retry/backoff, visibility, dead-letter replay, poison-message handling, concurrency, and run identities.
+  evidence: Story 1.1 records the managed queue/worker boundary; durable processing behavior belongs to Epic 4.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-1-record-the-production-platform-contract.md`
+  summary: Define rollback compatibility across migrations, queued jobs, and object schemas.
+  evidence: The current story defines application/configuration rollback gates; migration and processing compatibility belong to Epics 2 and 4.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-1-record-the-production-platform-contract.md`
+  summary: Define detailed backup cadence, data-class RPO/RTO coverage, retention durations, legal holds, and partial-purge rules.
+  evidence: The contract records pilot recovery targets and explicit retention gates; detailed lifecycle and recovery policy belongs to Epic 2.
+- source_spec: `_bmad-output/implementation-artifacts/spec-1-1-record-the-production-platform-contract.md`
+  summary: Define final telemetry thresholds, alert routing, escalation, and runbook links.
+  evidence: Story 1.1 records safe telemetry fields and operational ownership; measurable monitoring behavior belongs to Epic 4 and the Epic 6 release gate.

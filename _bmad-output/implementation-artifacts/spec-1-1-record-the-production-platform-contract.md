@@ -65,7 +65,7 @@ context:
 ## Verification
 
 **Commands:**
-- `python3 -m unittest tests.test_platform_contract` -- expected: all COMPLETE_CONTRACT, PROVIDER_GAP, and CONFLICTING_CHOICE contract checks pass.
+- `python3 -m unittest tests.test_platform_contract` -- expected: all exact contract-summary, environment, operational-gate, provider-gap, and conflict-authority checks pass.
 - `python3 -m unittest discover -s tests` -- expected: all existing and contract tests pass.
 - `python3 -m compileall -q circular_app tests` -- expected: no compilation errors.
 - `rg -n "Hosting|Region|Database|Object|Identity|Queue|WSGI|RPO|RTO|Owner|Verification" _bmad-output/implementation-artifacts/platform-contract-phase2.md` -- expected: every required contract dimension is present.
@@ -74,10 +74,23 @@ context:
 **Manual checks:**
 - Confirm the contract does not contain credentials, provider tokens, customer document content, or unresolved implicit choices.
 
-**Results:** Focused contract tests passed (4 tests); the full suite passed (89 tests); compilation and `git diff --check` passed. The contract names all required platform dimensions and owners, explicitly scopes provider gaps, and records conflict authority. Phase 2 Story 1.1 is linked in `done` status.
+**Results:** Focused contract tests passed (5 tests); the full suite passed (89 tests); compilation and `git diff --check` passed. The contract names all required platform dimensions and owners, explicitly scopes provider gaps, and records conflict authority. Phase 2 Story 1.1 is linked in `done` status.
 
 ## Review Triage Log
 
 | Verdict | Finding | Evidence / route |
 |---|---|---|
 | medium → patch | AWS product names could be read as unapproved provider selections, contrary to the story boundary. | Contract entries now label AWS service mappings as non-binding implementation targets and add a scoped provider-selection gap that blocks only Story 1.3 provisioning. |
+| false | The one-workspace pilot scope conflicts with isolation tests across two workspaces and two entities. | The contract scopes production data to one pilot workspace while explicitly requiring synthetic multi-workspace and multi-entity negative tests to prove isolation; these are test fixtures, not a production tenancy expansion. |
+| defer | Identity-to-membership mapping, role claims, logout, and deprovisioning are not fully specified. | These are implementation details for Epic 3 hosted identity and membership stories; Story 1.1 records the identity boundary and explicitly leaves the provider/policy gap. |
+| defer | Queue retry limits, backoff, visibility timeout, dead-letter replay, poison-message handling, concurrency, and run identity are not specified. | These are Epic 4 worker reliability decisions; Story 1.1 records only the managed queue/worker boundary and verification owner. |
+| defer | Rollback compatibility across migrations, queued jobs, and object schemas is not fully specified. | Schema and processing compatibility belong to Epic 2 migration/recovery and Epic 4 job stories; this story defines the application/configuration rollback gate. |
+| defer | RPO/RTO measurement boundaries do not define backup cadence and every included data class. | The contract names the pilot data set and restore evidence; backup cadence, queue/configuration coverage, and detailed recovery procedure are implementation work in Epic 2. |
+| defer | Retention lacks a complete data-class duration matrix and legal-hold/partial-purge rules. | Customer retention and purge policy are explicitly gated in Epic 2 and cannot be invented by this platform-boundary story. |
+| defer | Telemetry lacks final latency/error/queue-lag thresholds, alert routing, escalation, and runbook links. | Those operational thresholds are measured and finalized in Epic 4 processing monitoring and Epic 6 pilot release-gate stories. |
+| false | The contract status, spec review status, and tracker status are inconsistent. | The contract's `Approved` status describes the approved capability decisions; the spec's `in-review` status is the workflow lifecycle, and the Phase 2 tracker remains `done` for the implemented story pending this review pass. |
+| patch | Contract tests checked global terms and non-empty cells, allowing required rows or scoped values to disappear unnoticed. | Tests now assert exact platform rows, environment boundaries, operational gates, provider-gap scopes, conflict resolutions, owners, and verification evidence. |
+| patch | A duplicate or missing platform dimension could pass the contract tests. | Row-level summary assertions now require the exact required dimension set and exact approved values. |
+| patch | An empty decision cell could pass when other row cells were populated. | Row-level summary assertions compare each complete row, including the decision cell. |
+| patch | A provider-gap row could omit its blocking scope while another row supplied the global phrase. | Per-gap assertions now compare every gap's exact blocking scope. |
+| patch | A conflict row could omit authority while another row supplied the global phrase. | Per-conflict assertions now compare every resolution and authority cell. |
