@@ -155,6 +155,10 @@ def verify_security_contract():
         content = _read(path, "RELEASE_SECURITY_FILE_MISSING").lower()
         if any(marker.lower() in content for marker in forbidden):
             raise ReleaseVerificationError("RELEASE_SECRET_CONTRACT_FAILED")
+    runbook = _read(ROOT / "deployment" / "staging" / "RUNBOOK.md", "RELEASE_SECURITY_FILE_MISSING").casefold()
+    for marker in ("security acceptance", "provider-backed evidence", "mandatory control", "cross-tenant"):
+        if marker not in runbook:
+            raise ReleaseVerificationError("RELEASE_SECURITY_RUNBOOK_CONTRACT_FAILED")
     try:
         from circular_app.leak_scan import LeakScanError, assert_no_leaks, release_surfaces
         assert_no_leaks(release_surfaces(ROOT))

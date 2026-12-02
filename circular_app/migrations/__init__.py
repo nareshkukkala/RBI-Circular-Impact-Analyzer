@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 14
+CURRENT_SCHEMA_VERSION = 15
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
@@ -14,7 +14,7 @@ REQUIRED_TABLES = frozenset({
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision",
-    "scenario_manifest", "scenario_run",
+    "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -47,6 +47,8 @@ REQUIRED_COLUMNS = {
     "jira_reconciliation_decision": {"id", "decision_id", "workspace_key", "intent_id", "attempt_id", "decision", "rationale", "actor_ref", "request_id", "created_at"},
     "scenario_manifest": {"id", "manifest_id", "workspace_key", "version", "digest", "manifest", "actor_ref", "request_id", "created_at"},
     "scenario_run": {"id", "run_id", "manifest_id", "manifest_version", "workspace_key", "scenario_id", "scenario_fingerprint", "assessment", "assessment_revision", "source_id", "status", "expected_outcome", "observed_outcome", "blocker_code", "trace", "actor_ref", "request_id", "created_at"},
+    "security_acceptance_manifest": {"id", "manifest_id", "workspace_key", "version", "digest", "evidence_mode", "scope", "manifest", "actor_ref", "request_id", "created_at"},
+    "security_acceptance_result": {"id", "result_id", "manifest_id", "manifest_version", "workspace_key", "test_id", "control_code", "category", "mandatory", "expected_outcome", "outcome", "evidence_source", "correlation_id", "actor_ref", "timestamp", "audit_code", "audit_recorded", "disclosed", "owner", "next_action", "result_fingerprint", "result", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -76,6 +78,8 @@ REQUIRED_INDEXES = {
     "jira_reconciliation_decision": {"jira_reconciliation_decision_attempt_idx", "jira_reconciliation_decision_workspace_idx"},
     "scenario_manifest": {"scenario_manifest_workspace_idx", "scenario_manifest_identity_idx"},
     "scenario_run": {"scenario_run_workspace_idx", "scenario_run_manifest_idx", "scenario_run_identity_idx"},
+    "security_acceptance_manifest": {"security_acceptance_manifest_workspace_idx", "security_acceptance_manifest_identity_idx"},
+    "security_acceptance_result": {"security_acceptance_result_workspace_idx", "security_acceptance_result_manifest_idx", "security_acceptance_result_identity_idx"},
 }
 
 
@@ -921,6 +925,89 @@ POSTGRES_SCENARIO_VALIDATION_MIGRATION = Migration(
 )
 
 
+SQLITE_SECURITY_ACCEPTANCE_MIGRATION = Migration(
+    15,
+    "security_acceptance_history",
+    (
+        """CREATE TABLE IF NOT EXISTS security_acceptance_manifest (
+            id INTEGER PRIMARY KEY,
+            manifest_id TEXT NOT NULL,
+            workspace_key TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version >= 1),
+            digest TEXT NOT NULL,
+            evidence_mode TEXT NOT NULL CHECK (evidence_mode IN ('deterministic_local', 'staging_provider', 'combined')),
+            scope TEXT NOT NULL,
+            manifest TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, manifest_id, version),
+            UNIQUE (workspace_key, manifest_id, digest)
+        )""",
+        "CREATE INDEX IF NOT EXISTS security_acceptance_manifest_workspace_idx ON security_acceptance_manifest(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS security_acceptance_manifest_identity_idx ON security_acceptance_manifest(workspace_key, manifest_id, version)",
+        """CREATE TABLE IF NOT EXISTS security_acceptance_result (
+            id INTEGER PRIMARY KEY,
+            result_id TEXT NOT NULL UNIQUE,
+            manifest_id TEXT NOT NULL,
+            manifest_version INTEGER NOT NULL CHECK (manifest_version >= 1),
+            workspace_key TEXT NOT NULL,
+            test_id TEXT NOT NULL,
+            control_code TEXT NOT NULL,
+            category TEXT NOT NULL,
+            mandatory INTEGER NOT NULL CHECK (mandatory IN (0, 1)),
+            expected_outcome TEXT NOT NULL CHECK (expected_outcome IN ('passed', 'denied')),
+            outcome TEXT NOT NULL CHECK (outcome IN ('passed', 'denied', 'failed', 'incomplete')),
+            evidence_source TEXT NOT NULL CHECK (evidence_source IN ('deterministic_local', 'staging_provider')),
+            correlation_id TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            audit_code TEXT,
+            audit_recorded INTEGER NOT NULL CHECK (audit_recorded IN (0, 1)),
+            disclosed INTEGER NOT NULL CHECK (disclosed IN (0, 1)),
+            owner TEXT NOT NULL,
+            next_action TEXT NOT NULL,
+            result_fingerprint TEXT NOT NULL,
+            result TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, manifest_id, manifest_version, test_id, control_code)
+        )""",
+        "CREATE INDEX IF NOT EXISTS security_acceptance_result_workspace_idx ON security_acceptance_result(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS security_acceptance_result_manifest_idx ON security_acceptance_result(workspace_key, manifest_id, manifest_version, created_at)",
+        "CREATE INDEX IF NOT EXISTS security_acceptance_result_identity_idx ON security_acceptance_result(workspace_key, manifest_id, test_id, control_code, result_fingerprint)",
+        """CREATE TRIGGER IF NOT EXISTS security_acceptance_manifest_immutable_update
+           BEFORE UPDATE ON security_acceptance_manifest
+           BEGIN SELECT RAISE(ABORT, 'security acceptance manifests are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS security_acceptance_manifest_immutable_delete
+           BEFORE DELETE ON security_acceptance_manifest
+           BEGIN SELECT RAISE(ABORT, 'security acceptance manifests are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS security_acceptance_result_immutable_update
+           BEFORE UPDATE ON security_acceptance_result
+           BEGIN SELECT RAISE(ABORT, 'security acceptance results are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS security_acceptance_result_immutable_delete
+           BEFORE DELETE ON security_acceptance_result
+           BEGIN SELECT RAISE(ABORT, 'security acceptance results are immutable'); END""",
+    ),
+)
+
+
+POSTGRES_SECURITY_ACCEPTANCE_MIGRATION = Migration(
+    SQLITE_SECURITY_ACCEPTANCE_MIGRATION.version,
+    SQLITE_SECURITY_ACCEPTANCE_MIGRATION.name,
+    tuple(statement for statement in _postgresize(SQLITE_SECURITY_ACCEPTANCE_MIGRATION).statements
+          if not statement.startswith("CREATE TRIGGER")) + (
+        """CREATE OR REPLACE FUNCTION security_acceptance_history_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'security acceptance history is immutable'; END; $$""",
+        """CREATE TRIGGER security_acceptance_manifest_immutable
+           BEFORE UPDATE OR DELETE ON security_acceptance_manifest
+           FOR EACH ROW EXECUTE FUNCTION security_acceptance_history_immutable()""",
+        """CREATE TRIGGER security_acceptance_result_immutable
+           BEFORE UPDATE OR DELETE ON security_acceptance_result
+           FOR EACH ROW EXECUTE FUNCTION security_acceptance_history_immutable()""",
+    ),
+)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -1025,17 +1112,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_SCENARIO_VALIDATION_MIGRATION
+        return SQLITE_SECURITY_ACCEPTANCE_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_SCENARIO_VALIDATION_MIGRATION
+        return POSTGRES_SECURITY_ACCEPTANCE_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION, SQLITE_SECURITY_ACCEPTANCE_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION, POSTGRES_SECURITY_ACCEPTANCE_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 

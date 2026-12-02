@@ -7,11 +7,13 @@ import unittest
 
 from circular_app.migrations.transfer import export_sqlite, import_snapshot
 from circular_app.artifacts import LocalArtifactStore
-from circular_app.authorization import AuthorizationContext
+from circular_app.access import Account
+from circular_app.authorization import AuthorizationContext, local_context
 from circular_app.delivery import JiraIntegrationService
 from circular_app.memberships import MembershipStore
 from circular_app.pilot import Pilot
 from circular_app.sources import Store
+from circular_app.security_acceptance import SecurityAcceptanceService
 from circular_app.workflow import Workflow
 from circular_app.database import PostgresStore
 
@@ -76,6 +78,34 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 {"benchmark": "b", "segment": "s", "metric": "completion", "numerator": "1", "denominator": "1"},
                 "product",
             )
+            security_categories = (
+                ("authentication", "passed"), ("grants", "passed"), ("links", "passed"),
+                ("objects", "passed"), ("exports", "passed"), ("jobs", "passed"),
+                ("secrets", "passed"), ("cross_tenant", "denied"), ("audit", "denied"),
+            )
+            security_manifest = {
+                "format": "rbi-security-acceptance-v1", "manifest_id": "pg-security", "version": 1,
+                "evidence_mode": "deterministic_local", "scope": {"workspace_key": sqlite_store.workspace_key},
+                "controls": [{
+                    "test_id": f"pg-{category}", "control_code": f"{category}-boundary", "category": category,
+                    "mandatory": True, "expected_outcome": expected, "evidence_source": "deterministic_local",
+                    "owner": "security-owner", "next_action": "Review the bounded result.",
+                } for category, expected in security_categories],
+            }
+            security_results = [{
+                "test_id": control["test_id"], "control_code": control["control_code"],
+                "outcome": control["expected_outcome"], "evidence_source": "deterministic_local",
+                "correlation_id": f"pg-security-{index}", "actor_ref": "local:security",
+                "workspace_key": sqlite_store.workspace_key, "timestamp": "2026-12-02T00:00:00Z",
+                "audit_code": "access.denied" if control["expected_outcome"] == "denied" else None,
+                "audit_recorded": control["expected_outcome"] == "denied", "disclosed": False,
+                "owner": "security-owner", "next_action": "Review the bounded result.",
+            } for index, control in enumerate(security_manifest["controls"], start=1)]
+            SecurityAcceptanceService(sqlite_store).run(
+                security_manifest, "security", context=local_context(
+                    sqlite_store, Account("security", "compliance", ""),
+                ), results=security_results,
+            )
             sqlite_path.chmod(0o600)
             snapshot = root / "transfer.json"
             export_sqlite(sqlite_path, snapshot)
@@ -86,11 +116,15 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             self.assertEqual(postgres.get(source_id)["digest"], sqlite_store.get(source_id)["digest"])
             with postgres.connect() as db:
                 dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
+                security_count = db.execute("SELECT COUNT(*) FROM security_acceptance_result").fetchone()[0]
             self.assertEqual(tuple(dispatch), ("succeeded", "PROJ-1"))
+            self.assertEqual(security_count, 9)
             db = postgres.connect()
             try:
                 with self.assertRaises(Exception):
                     db.execute("UPDATE jira_creation_intent SET marker = ?", ("rbi-" + "0" * 32,))
+                with self.assertRaises(Exception):
+                    db.execute("DELETE FROM security_acceptance_result")
             finally:
                 db.close()
 

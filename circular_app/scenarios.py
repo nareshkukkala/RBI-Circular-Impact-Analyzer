@@ -502,7 +502,8 @@ class ScenarioService:
                 "expected_outcome": row["expected_outcome"], "observed_outcome": row["observed_outcome"],
                 "blocker_code": row["blocker_code"], "trace": trace, "created_at": row["created_at"], "reused": reused}
 
-    def checklist(self, manifest_id=None, version=None, context=None):
+    def checklist(self, manifest_id=None, version=None, context=None, security=None,
+                  security_manifest_id=None, security_version=None):
         current = self._read_context(context)
         with closing(self.store.connect()) as db:
             if manifest_id is None:
@@ -511,9 +512,10 @@ class ScenarioService:
             else:
                 row = self._manifest_row(db, manifest_id, version)
             if not row:
-                return {"status": "incomplete", "manifest": None, "scenario_count": 0, "passed": 0,
+                result = {"status": "incomplete", "manifest": None, "scenario_count": 0, "passed": 0,
                         "blocked": 0, "incomplete": 0, "failed": 0, "scenarios": [],
                         "blockers": ["manifest_unavailable"], "unsupported_approved": 0, "unsupported_exported": 0}
+                return self._with_security(result, security, current, security_manifest_id, security_version)
             rows = db.execute("SELECT * FROM scenario_run WHERE workspace_key=? AND manifest_id=? AND manifest_version=? ORDER BY id",
                               (self.workspace_key, row["manifest_id"], row["version"])).fetchall()
             visible = []
@@ -532,7 +534,26 @@ class ScenarioService:
                     if not current.permits(entity):
                         continue
                 visible.append(self._run_result(item))
-            return self._checklist_from_rows(row, visible)
+            return self._with_security(self._checklist_from_rows(row, visible), security, current,
+                                       security_manifest_id, security_version)
+
+    @staticmethod
+    def _with_security(checklist, security, context, security_manifest_id=None, security_version=None):
+        if security is None:
+            return checklist
+        security_checklist = security.checklist(manifest_id=security_manifest_id, version=security_version,
+                                                context=context)
+        checklist = dict(checklist)
+        checklist["security"] = security_checklist
+        if security_checklist["status"] != "ready":
+            checklist["blockers"] = list(checklist.get("blockers", []))
+            checklist["blockers"].extend(
+                f"security_{item.get('code', 'blocked') if isinstance(item, dict) else item}"
+                for item in security_checklist.get("blockers", [])
+            )
+            checklist["blockers"] = list(dict.fromkeys(checklist["blockers"]))
+            checklist["status"] = "blocked" if security_checklist["status"] == "blocked" else "incomplete"
+        return checklist
 
     def _checklist_from_rows(self, manifest_row, results):
         blockers_found = []

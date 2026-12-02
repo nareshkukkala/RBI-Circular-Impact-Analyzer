@@ -21,6 +21,7 @@ from .access import Account, account_for_identity, authenticate, configured_acco
 from .catalog import Catalog
 from .pilot import Pilot
 from .scenarios import ScenarioError, ScenarioService
+from .security_acceptance import SecurityAcceptanceError, SecurityAcceptanceService
 from .memberships import MembershipError, MembershipStore
 from .inspection import source_view
 from . import workspace
@@ -40,6 +41,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run",
+    "security_acceptance_manifest", "security_acceptance_result",
 })
 
 
@@ -276,7 +278,9 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         audit_cutoff = int(configured_retention) if configured_retention else None
     else:
         audit_cutoff = audit_retention
-    base_catalog, base_pilot, base_scenarios = Catalog(store), Pilot(store), ScenarioService(store)
+    base_catalog, base_pilot = Catalog(store), Pilot(store)
+    base_security = SecurityAcceptanceService(store)
+    base_scenarios = ScenarioService(store)
     base_memberships = MembershipStore(store)
     base_jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
     accounts = named_accounts or [
@@ -296,7 +300,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         selection_fields = None
         store = base_workflow.store
         workflow = base_workflow
-        catalog, pilot, scenarios = base_catalog, base_pilot, base_scenarios
+        catalog, pilot, scenarios, security = base_catalog, base_pilot, base_scenarios, base_security
         memberships = base_memberships
         jobs = base_jobs
 
@@ -419,7 +423,9 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         if context.workspace_key != store.workspace_key:
             store = store.scoped(context.workspace_key)
             workflow = Workflow(store)
-            catalog, pilot, scenarios = Catalog(store), Pilot(store), ScenarioService(store)
+            catalog, pilot = Catalog(store), Pilot(store)
+            security = SecurityAcceptanceService(store)
+            scenarios = ScenarioService(store)
             memberships = MembershipStore(store)
             jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
             membership = memberships.resolve(context.identity_ref, context.issuer)
@@ -671,17 +677,22 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 return respond("404 Not Found")
             if method == "GET":
                 try:
-                    filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=4))
+                    filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=6))
                     manifest_id = filters.get("manifest_id") or None
                     version = int(filters["version"]) if filters.get("version") else None
-                    checklist = scenarios.checklist(manifest_id=manifest_id, version=version, context=context)
+                    security_manifest_id = filters.get("security_manifest_id") or None
+                    security_version = int(filters["security_version"]) if filters.get("security_version") else None
+                    checklist = scenarios.checklist(
+                        manifest_id=manifest_id, version=version, context=context, security=security,
+                        security_manifest_id=security_manifest_id, security_version=security_version,
+                    )
                 except (ValueError, ScenarioError, AuthorizationDenied):
                     return respond("404 Not Found")
                 if filters.get("format") == "json" or "application/json" in env.get("HTTP_ACCEPT", ""):
                     return respond("200 OK", json.dumps(checklist, ensure_ascii=False, sort_keys=True).encode(),
                                    "application/json; charset=utf-8")
                 return respond("200 OK", page("Pilot release checklist",
-                    workspace.release_checklist_page(scenarios, actor, csrf, context=context), role=user_role))
+                    workspace.release_checklist_page(scenarios, actor, csrf, context=context, security=security), role=user_role))
             if method == "POST":
                 if actor not in {"compliance", "product"}:
                     return respond("403 Forbidden")
@@ -689,20 +700,33 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     fields = urlencoded(env, 300000)
                     if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
                         raise PermissionError
-                    manifest = json.loads(fields.get("manifest", ""))
-                    checklist = scenarios.run(manifest, actor, context=context, request_id=request_marker)
+                    if fields.get("security_manifest"):
+                        manifest = json.loads(fields.get("security_manifest", ""))
+                        results = json.loads(fields.get("security_results", "[]")) if fields.get("security_results") else []
+                        provider_evidence = json.loads(fields.get("provider_evidence", "null")) if fields.get("provider_evidence") else None
+                        checklist = security.run(manifest, actor, context=context, results=results,
+                                                 provider_evidence=provider_evidence, request_id=request_marker)
+                    else:
+                        manifest = json.loads(fields.get("manifest", ""))
+                        checklist = scenarios.run(manifest, actor, context=context, request_id=request_marker)
                 except PermissionError:
                     return respond("403 Forbidden")
                 except (ValueError, ScenarioError, IntakeError, AuthorizationDenied) as exc:
                     emit(logger, "scenario.validation", request_id=request_marker, outcome="failed",
                          failure_code=getattr(exc, "code", "scenario_invalid"))
                     return respond("422 Unprocessable Entity", page("Pilot release checklist",
-                        workspace.release_checklist_page(scenarios, actor, csrf, str(exc), context=context), role=user_role))
-                emit(logger, "scenario.validation", request_id=request_marker, outcome=checklist["status"],
-                     scenario_count=checklist["scenario_count"], succeeded_count=checklist["passed"],
-                     blocked_count=checklist["blocked"], incomplete_count=checklist["incomplete"],
-                     failed_count=checklist["failed"], unsupported_approved=checklist["unsupported_approved"],
-                     unsupported_exported=checklist["unsupported_exported"])
+                        workspace.release_checklist_page(scenarios, actor, csrf, str(exc), context=context, security=security), role=user_role))
+                if "control_count" in checklist:
+                    emit(logger, "security.acceptance", request_id=request_marker, security_status=checklist["status"],
+                         security_control_count=checklist["control_count"], security_passed_count=checklist["passed"],
+                         security_failed_count=checklist["failed"], security_incomplete_count=checklist["incomplete"],
+                         security_provider_count=checklist["provider_count"], security_local_count=checklist["local_count"])
+                else:
+                    emit(logger, "scenario.validation", request_id=request_marker, outcome=checklist["status"],
+                         scenario_count=checklist["scenario_count"], succeeded_count=checklist["passed"],
+                         blocked_count=checklist["blocked"], incomplete_count=checklist["incomplete"],
+                         failed_count=checklist["failed"], unsupported_approved=checklist["unsupported_approved"],
+                         unsupported_exported=checklist["unsupported_exported"])
                 return respond("303 See Other", extra=(("Location", "/pilot/release-checklist"),))
         if path in {"/catalog", "/catalog/profile", "/catalog/baseline", "/catalog/baseline_pdf", "/pilot"}:
             if restricted:

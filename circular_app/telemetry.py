@@ -21,6 +21,8 @@ SAFE_FIELDS = frozenset({
     "succeeded_count", "failed_count", "uncertain_count", "intent_id", "attempt_id",
     "resolution", "evidence_code", "decision", "scenario_count", "blocked_count", "incomplete_count",
     "unsupported_approved", "unsupported_exported",
+    "security_status", "security_control_count", "security_passed_count", "security_failed_count",
+    "security_incomplete_count", "security_provider_count", "security_local_count",
 })
 
 

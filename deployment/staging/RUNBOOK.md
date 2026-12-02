@@ -98,6 +98,12 @@ For the hosted-identity probe, use a staging Cognito token signed by the configu
 
 Expected probe responses are status `200`; readiness must become `503` with `{"status":"unavailable"}` when the database/schema dependency is unavailable. Confirm HTTP redirects to HTTPS, Gunicorn is not publicly reachable, Jira remains disabled, and logs contain only safe IDs, stages, durations, and outcomes.
 
+## Security acceptance gate
+
+Before pilot sign-off, run the complete security acceptance matrix through the protected release checklist. The matrix must cover authentication, grants, links, objects, exports, jobs, secrets, and cross-tenant boundaries, including authorized, revoked, stale, forged-scope, and denied paths. A mandatory control failure, missing result, disclosure, or cross-tenant success blocks the checklist; review the safe control code, owner, next action, and correlation ID only.
+
+Deterministic local evidence and provider-backed evidence are separate evidence modes. Local tests do not claim live OIDC, AWS, queue, object-store, secret-provider, or external-integration proof. For staging/provider evidence, record only the validated provider evidence ID, operator reference, issued time, and safe signature metadata; never copy tokens, credentials, document text, request bodies, or provider responses. Reconcile the immutable manifest/results after transfer or restore. Release exceptions and any final production authorization remain owned by Story 6.4 and its approved release authority.
+
 ## Jira sandbox configuration
 
 Jira sandbox configuration is workspace-scoped and available only to a workspace-wide Product administrator at `/settings/jira`. Provide an HTTPS `*.atlassian.net` site that is present in the explicit `RBI_JIRA_SANDBOX_ALLOWLIST`, the project key, the issue type, and the opaque provider secret reference. The application resolves the matching provider-injected credential and `RBI_JIRA_CREDENTIAL_VERSION` server-side; never enter, print, or copy a Jira token, authorization header, request body, or provider response.

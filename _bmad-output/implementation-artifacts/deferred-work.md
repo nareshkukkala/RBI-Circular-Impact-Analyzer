@@ -80,3 +80,12 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-6-1-validate-representative-regulatory-scenarios.md`
   summary: Rehearse PostgreSQL scenario persistence and immutable-trigger behavior against the managed pilot database.
   evidence: The PostgreSQL migration and transfer definitions are present and local SQLite coverage passes, but the configured PostgreSQL integration URL is unavailable in this run.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-2-complete-security-isolation-and-audit-acceptance.md`
+  summary: Execute the security matrix against hosted identities and provider-backed staging resources, including live revocation, object, queue, secret, and cross-tenant denial evidence.
+  evidence: The deterministic local matrix, immutable evidence records, provider-evidence labelling, and release projection are covered locally; live OIDC/AWS provider execution requires authorized staging credentials and operator-owned cleanup.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-2-complete-security-isolation-and-audit-acceptance.md`
+  summary: Bind provider-evidence signatures to a trusted staging key and verify the signed payload cryptographically.
+  evidence: This story validates the bounded provider envelope shape, preserves its evidence identity, and labels it as provider-backed; the trusted key, signing protocol, and provider payload contract require an approved staging integration decision.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-2-complete-security-isolation-and-audit-acceptance.md`
+  summary: Define and enforce a maximum age policy for security evidence timestamps.
+  evidence: Timestamps are normalized and bounded, but no approved freshness window or clock-skew policy exists; release policy must establish the window before stale-evidence blocking is enabled.

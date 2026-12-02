@@ -25,7 +25,7 @@ TRANSFER_TABLES = (
     "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision",
-    "scenario_manifest", "scenario_run",
+    "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result",
 )
 TRANSFER_COLUMNS = {
     "source": ("id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "parse_result_id", "parse_result_digest", "parser_version", "configuration_version", "blocker_code", "imported_at"),
@@ -57,6 +57,8 @@ TRANSFER_COLUMNS = {
     "jira_reconciliation_decision": ("id", "decision_id", "workspace_key", "intent_id", "attempt_id", "decision", "rationale", "actor_ref", "request_id", "created_at"),
     "scenario_manifest": ("id", "manifest_id", "workspace_key", "version", "digest", "manifest", "actor_ref", "request_id", "created_at"),
     "scenario_run": ("id", "run_id", "manifest_id", "manifest_version", "workspace_key", "scenario_id", "scenario_fingerprint", "assessment", "assessment_revision", "source_id", "status", "expected_outcome", "observed_outcome", "blocker_code", "trace", "actor_ref", "request_id", "created_at"),
+    "security_acceptance_manifest": ("id", "manifest_id", "workspace_key", "version", "digest", "evidence_mode", "scope", "manifest", "actor_ref", "request_id", "created_at"),
+    "security_acceptance_result": ("id", "result_id", "manifest_id", "manifest_version", "workspace_key", "test_id", "control_code", "category", "mandatory", "expected_outcome", "outcome", "evidence_source", "correlation_id", "actor_ref", "timestamp", "audit_code", "audit_recorded", "disclosed", "owner", "next_action", "result_fingerprint", "result", "created_at"),
 }
 DB_COLUMNS = {table: columns[:-1] if table == "artifact" else columns for table, columns in TRANSFER_COLUMNS.items()}
 PRIMARY_KEYS = {
@@ -89,6 +91,8 @@ PRIMARY_KEYS = {
     "jira_reconciliation_decision": ("id",),
     "scenario_manifest": ("id",),
     "scenario_run": ("id",),
+    "security_acceptance_manifest": ("id",),
+    "security_acceptance_result": ("id",),
 }
 MEMBERSHIP_IDENTITY = re.compile(r"oidc:[0-9a-f]{32}\Z")
 MEMBERSHIP_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
@@ -738,6 +742,86 @@ def _validate_scenario_tables(tables, workspace_key):
         run_keys.add(key)
 
 
+def _validate_security_acceptance_tables(tables, workspace_key):
+    """Validate security acceptance history without accepting protected content."""
+    from ..security_acceptance import SecurityAcceptanceError, validate_manifest, validate_result
+
+    manifests = {}
+    for row in tables["security_acceptance_manifest"]:
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["security_acceptance_manifest"]}
+        if (not isinstance(decoded["id"], int) or decoded["id"] <= 0
+                or decoded["workspace_key"] != workspace_key
+                or not isinstance(decoded["manifest_id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["manifest_id"])
+                or not isinstance(decoded["version"], int) or isinstance(decoded["version"], bool) or decoded["version"] < 1
+                or not isinstance(decoded["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}\Z", decoded["digest"])
+                or decoded["evidence_mode"] not in {"deterministic_local", "staging_provider", "combined"}
+                or not isinstance(decoded["scope"], str) or len(decoded["scope"]) > 10000
+                or not isinstance(decoded["manifest"], str) or len(decoded["manifest"]) > 500000
+                or not isinstance(decoded["actor_ref"], str) or not decoded["actor_ref"] or len(decoded["actor_ref"]) > 256
+                or not isinstance(decoded["request_id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z", decoded["request_id"])
+                or not _valid_timestamp(decoded["created_at"])):
+            raise MigrationError("transfer security acceptance manifest is invalid")
+        try:
+            manifest = json.loads(decoded["manifest"])
+            scope = json.loads(decoded["scope"])
+            normalized = validate_manifest(manifest, workspace_key)
+        except (TypeError, ValueError, UnicodeError, SecurityAcceptanceError) as exc:
+            raise MigrationError("transfer security acceptance manifest is invalid") from exc
+        if (normalized["manifest_id"] != decoded["manifest_id"] or normalized["version"] != decoded["version"]
+                or normalized["evidence_mode"] != decoded["evidence_mode"]
+                or scope != normalized["scope"]
+                or hashlib.sha256(decoded["manifest"].encode()).hexdigest() != decoded["digest"]):
+            raise MigrationError("transfer security acceptance manifest integrity is invalid")
+        key = (decoded["manifest_id"], decoded["version"])
+        if key in manifests:
+            raise MigrationError("transfer security acceptance manifest is duplicated")
+        manifests[key] = normalized
+
+    result_keys = set()
+    for row in tables["security_acceptance_result"]:
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["security_acceptance_result"]}
+        manifest = manifests.get((decoded["manifest_id"], decoded["manifest_version"]))
+        control = next((item for item in manifest["controls"]
+                        if item["test_id"] == decoded["test_id"] and item["control_code"] == decoded["control_code"]), None) if manifest else None
+        if (not isinstance(decoded["id"], int) or decoded["id"] <= 0
+                or not isinstance(decoded["result_id"], str) or not re.fullmatch(r"sacc_[a-f0-9]{32}\Z", decoded["result_id"])
+                or decoded["workspace_key"] != workspace_key or control is None
+                or decoded["category"] != control["category"] or bool(decoded["mandatory"]) != control["mandatory"]
+                or decoded["expected_outcome"] != control["expected_outcome"]
+                or decoded["outcome"] not in {"passed", "denied", "failed", "incomplete"}
+                or decoded["evidence_source"] != control["evidence_source"]
+                or not isinstance(decoded["correlation_id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z", decoded["correlation_id"])
+                or not isinstance(decoded["actor_ref"], str) or not decoded["actor_ref"] or len(decoded["actor_ref"]) > 256
+                or not _valid_timestamp(decoded["timestamp"])
+                or (decoded["audit_code"] is not None and (not isinstance(decoded["audit_code"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["audit_code"])))
+                or decoded["audit_recorded"] not in (0, 1) or decoded["disclosed"] not in (0, 1)
+                or not isinstance(decoded["owner"], str) or not decoded["owner"] or len(decoded["owner"]) > 256
+                or not isinstance(decoded["next_action"], str) or not decoded["next_action"] or len(decoded["next_action"]) > 512
+                or not isinstance(decoded["result_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}\Z", decoded["result_fingerprint"])
+                or not isinstance(decoded["result"], str) or len(decoded["result"]) > 10000):
+            raise MigrationError("transfer security acceptance result is invalid")
+        try:
+            result = json.loads(decoded["result"])
+            provider_envelope = None
+            if decoded["evidence_source"] == "staging_provider":
+                provider_envelope = {
+                    "validated": True,
+                    "evidence_id": result.get("provider_evidence_id"),
+                    "operator_ref": result.get("provider_operator_ref"),
+                    "issued_at": result.get("provider_issued_at"),
+                }
+            safe_result = validate_result(result, control, workspace_key, provider_envelope)
+        except (TypeError, ValueError, UnicodeError, SecurityAcceptanceError) as exc:
+            raise MigrationError("transfer security acceptance result is invalid") from exc
+        expected_fingerprint = hashlib.sha256(json.dumps(safe_result, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if expected_fingerprint != decoded["result_fingerprint"]:
+            raise MigrationError("transfer security acceptance result integrity is invalid")
+        key = (decoded["manifest_id"], decoded["manifest_version"], decoded["test_id"], decoded["control_code"])
+        if key in result_keys:
+            raise MigrationError("transfer security acceptance result is duplicated")
+        result_keys.add(key)
+
+
 def _encode(value):
     if isinstance(value, bytes):
         return {"__bytes__": base64.b64encode(value).decode("ascii")}
@@ -776,7 +860,7 @@ def export_sqlite(source_path, output_path, workspace_key=None):
             raise MigrationError("transfer workspace identity is invalid")
         tables = {}
         workspace_tables = {"source", "catalog_revision", "pilot_observation", "assessment_revision", "artifact",
-                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot", "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit", "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run"}
+                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot", "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit", "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result"}
         for table in TRANSFER_TABLES:
             if table == "workspace_identity":
                 rows = [{"singleton": 1, "key": selected_workspace}]
@@ -865,6 +949,8 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
         snapshot["tables"].setdefault("jira_reconciliation_decision", [])
         snapshot["tables"].setdefault("scenario_manifest", [])
         snapshot["tables"].setdefault("scenario_run", [])
+        snapshot["tables"].setdefault("security_acceptance_manifest", [])
+        snapshot["tables"].setdefault("security_acceptance_result", [])
     elif snapshot.get("schema_version") != CURRENT_SCHEMA_VERSION:
         raise MigrationError("transfer schema version is unsupported")
     tables = snapshot.get("tables")
@@ -886,6 +972,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
         _validate_mapping_preview_tables(tables, incoming_key)
         _validate_dispatch_tables(tables, incoming_key)
         _validate_scenario_tables(tables, incoming_key)
+        _validate_security_acceptance_tables(tables, incoming_key)
         if target_identity and target_identity["key"] != incoming_key:
             populated = any(
                 connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()
@@ -908,7 +995,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                 decoded = {column: _decode(row[column]) for column in columns}
                 if table in {"source", "catalog_revision", "pilot_observation"} and decoded.get("workspace_key") is None:
                     decoded["workspace_key"] = incoming_key
-                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot", "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit", "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run"} and decoded.get("workspace_key") != incoming_key:
+                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot", "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit", "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result"} and decoded.get("workspace_key") != incoming_key:
                     raise MigrationError("transfer workspace ownership is invalid")
                 if table == "artifact":
                     if object_store is None or not isinstance(decoded["object_bytes"], bytes):
@@ -1007,7 +1094,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                     if not existing or any(existing[column] != decoded[column] for column in db_columns):
                         raise MigrationError("transfer conflicts with existing data")
         if dialect == "postgres":
-            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job_audit", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot", "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit", "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run"):
+            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job_audit", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot", "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit", "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result"):
                 connection.execute(
                     "SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM " + table,
                     (table,),

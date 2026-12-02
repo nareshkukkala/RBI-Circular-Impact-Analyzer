@@ -545,10 +545,10 @@ def pilot_page(pilot, role, csrf, error="", activity=None, context=None):
             f'<summary>Measure definitions</summary><dl>{names}</dl></details></section>')
 
 
-def release_checklist_page(scenarios, role, csrf, error="", context=None):
+def release_checklist_page(scenarios, role, csrf, error="", context=None, security=None):
     """Render a bounded scenario checklist without source or claim content."""
     manifests = scenarios.manifests(context=context)
-    checklist = scenarios.checklist(context=context)
+    checklist = scenarios.checklist(context=context, security=security)
     report = escape(json.dumps(checklist, ensure_ascii=False, indent=2, sort_keys=True))
     alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
     options = "".join(
@@ -563,6 +563,15 @@ def release_checklist_page(scenarios, role, csrf, error="", context=None):
             '<label for="scenario-manifest">Representative scenario manifest JSON</label>'
             '<textarea id="scenario-manifest" name="manifest" rows="8" maxlength="300000" required></textarea>'
             '<button>Validate scenario corpus</button></form>'
+            '<form method="post" action="/pilot/release-checklist">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<label for="security-manifest">Security acceptance manifest JSON</label>'
+            '<textarea id="security-manifest" name="security_manifest" rows="8" maxlength="500000" required></textarea>'
+            '<label for="security-results">Bounded security results JSON (optional when evidence is incomplete)</label>'
+            '<textarea id="security-results" name="security_results" rows="5" maxlength="500000"></textarea>'
+            '<label for="provider-evidence">Validated provider evidence envelope JSON (optional)</label>'
+            '<textarea id="provider-evidence" name="provider_evidence" rows="4" maxlength="10000"></textarea>'
+            '<button>Record security acceptance</button></form>'
         )
     return (
         f'<p><a href="/pilot">Pilot scorecard</a> · <a href="/assessments">Assessments</a> · '

@@ -2,6 +2,7 @@
 
 from base64 import b64encode
 import csv
+import copy
 from io import BytesIO, StringIO
 import json
 import os
@@ -287,6 +288,68 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
         payload = json.loads(body)
         self.assertEqual(payload["manifest"]["manifest_id"], "route-corpus")
         self.assertNotIn("source_text", body.decode())
+        security_categories = (
+            ("authentication", "passed"), ("grants", "passed"), ("links", "passed"),
+            ("objects", "passed"), ("exports", "passed"), ("jobs", "passed"),
+            ("secrets", "passed"), ("cross_tenant", "denied"), ("audit", "denied"),
+        )
+        security_controls = [{
+            "test_id": f"route-{category}", "control_code": f"{category}-boundary",
+            "category": category, "mandatory": True, "expected_outcome": expected,
+            "evidence_source": "deterministic_local", "owner": "security-owner",
+            "next_action": "Review the bounded result.",
+        } for category, expected in security_categories]
+        security_manifest = {
+            "format": "rbi-security-acceptance-v1", "manifest_id": "route-security", "version": 1,
+            "evidence_mode": "deterministic_local",
+            "scope": {"workspace_key": self.store.workspace_key},
+            "controls": security_controls,
+        }
+        security_result = [{
+            "test_id": control["test_id"], "control_code": control["control_code"],
+            "outcome": control["expected_outcome"], "evidence_source": "deterministic_local",
+            "correlation_id": f"route-security-{index}", "actor_ref": "local:ProductAdmin",
+            "workspace_key": self.store.workspace_key, "timestamp": "2026-12-02T00:00:00Z",
+            "audit_code": "access.denied" if control["expected_outcome"] == "denied" else None,
+            "audit_recorded": control["expected_outcome"] == "denied", "disclosed": False,
+            "owner": "security-owner", "next_action": "Review the bounded result.",
+        } for index, control in enumerate(security_controls, start=1)]
+        status, headers, _ = self.request("ProductAdmin", "/pilot/release-checklist", {
+            "token": self.token, "security_manifest": json.dumps(security_manifest),
+            "security_results": json.dumps(security_result),
+        })
+        self.assertEqual((status, headers.get("Location")), (303, "/pilot/release-checklist"))
+        status, _, body = self.request("ProductAdmin", "/pilot/release-checklist?format=json")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["security"]["status"], "ready")
+        self.assertIn("route-security-1", body.decode())
+        self.assertNotIn("password", body.decode().lower())
+        blocked_manifest = copy.deepcopy(security_manifest)
+        blocked_manifest["version"] = 2
+        blocked_results = copy.deepcopy(security_result)
+        blocked_results[0]["outcome"] = "failed"
+        status, headers, _ = self.request("ProductAdmin", "/pilot/release-checklist", {
+            "token": self.token, "security_manifest": json.dumps(blocked_manifest),
+            "security_results": json.dumps(blocked_results),
+        })
+        self.assertEqual((status, headers.get("Location")), (303, "/pilot/release-checklist"))
+        status, _, body = self.request("ProductAdmin", "/pilot/release-checklist?format=json")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["security"]["status"], "blocked")
+        self.assertEqual(payload["status"], "blocked")
+        self.assertIn("security_mandatory_result_mismatch", payload["blockers"])
+        status, _, body = self.request(
+            "ProductAdmin",
+            "/pilot/release-checklist?format=json&manifest_id=route-corpus&version=1"
+            "&security_manifest_id=route-security&security_version=1",
+        )
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["manifest"]["manifest_id"], "route-corpus")
+        self.assertEqual(payload["security"]["manifest"]["version"], 1)
+        self.assertEqual(payload["security"]["status"], "ready")
         self.assertEqual(self.request("Other", "/pilot/release-checklist", {
             "token": self.token, "manifest": json.dumps(manifest),
         })[0], 404)
