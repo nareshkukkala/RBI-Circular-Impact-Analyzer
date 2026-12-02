@@ -42,6 +42,7 @@ HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net")
 CUSTOM_FIELD = re.compile(r"customfield_[0-9]+")
 SECRET_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 ISSUE_TYPE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}\Z")
+SAFE_RECONCILIATION_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 REJECTED_CREATE = {400, 401, 403, 404, 405, 413, 415, 422}
 JIRA_MAPPING_FIELDS = frozenset(CSV_FIELDS) | {"scope", "links"}
 
@@ -361,6 +362,7 @@ class JiraOutcome:
     key: str | None = None
     url: str | None = None
     message: str = ""
+    code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -750,32 +752,47 @@ class JiraClient:
         except HTTPError as exc:
             with exc:
                 if exc.code in REJECTED_CREATE:
-                    return JiraOutcome("failed", message=f"Jira rejected issue creation (HTTP {exc.code}).")
-                return JiraOutcome("uncertain", message=f"Jira issue creation is unconfirmed (HTTP {exc.code}).")
+                    return JiraOutcome("failed", message=f"Jira rejected issue creation (HTTP {exc.code}).", code="provider_rejected")
+                return JiraOutcome("uncertain", message=f"Jira issue creation is unconfirmed (HTTP {exc.code}).", code="uncertain_provider_result")
         except (OSError, ValueError):
-            return JiraOutcome("uncertain", message="Jira issue creation is unconfirmed. Reconcile before retrying.")
+            return JiraOutcome("uncertain", message="Jira issue creation is unconfirmed. Reconcile before retrying.", code="uncertain_provider_result")
 
     def lookup(self, marker):
         """Search by the stable label. Empty search results are never proof a retry is safe."""
         if not MARKER.fullmatch(marker):
             raise DeliveryError("A valid Jira correlation marker is required.")
         jql = f'project = "{self.config.project}" AND labels = "{marker}"'
-        query = urlencode({"jql": jql, "maxResults": 2, "fields": "key"})
+        query = urlencode({"jql": jql, "maxResults": 2, "fields": "key,labels,project,issuetype"})
         try:
             result = self._request("/rest/api/3/search/jql?" + query)
             issues = result.get("issues")
             if not isinstance(issues, list) or any(not isinstance(issue, dict) for issue in issues):
                 raise ValueError("Jira search response was invalid.")
             if len(issues) == 1 and result.get("isLast") is True and not result.get("nextPageToken"):
-                return self._created(issues[0].get("key"))
+                issue = issues[0]
+                fields = issue.get("fields") if isinstance(issue.get("fields"), dict) else {}
+                labels = fields.get("labels")
+                project = fields.get("project")
+                issue_type = fields.get("issuetype")
+                type_matches = isinstance(issue_type, dict) and (
+                    str(issue_type.get("id", "")) == self.config.issue_type
+                    or str(issue_type.get("name", "")).casefold() == self.config.issue_type.casefold()
+                )
+                if (not isinstance(labels, list) or marker not in labels
+                        or not isinstance(project, dict) or project.get("key") != self.config.project
+                        or not type_matches):
+                    return JiraOutcome("uncertain", message="The Jira search result did not match the pinned issue identity.", code="mismatched_match")
+                outcome = self._created(issue.get("key"))
+                return outcome if outcome.status == "created" else replace(outcome, code="mismatched_match")
             if not issues and result.get("isLast") is True and not result.get("nextPageToken"):
-                return JiraOutcome("not_found", message="No indexed match. A previous write may still be pending.")
-            return JiraOutcome("uncertain", message="The Jira search could not confirm a unique match.")
+                return JiraOutcome("not_found", message="No indexed match. A previous write may still be pending.", code="no_unique_match")
+            return JiraOutcome("uncertain", message="The Jira search could not confirm a unique match.", code="ambiguous_or_paginated")
         except HTTPError as exc:
+            code = "provider_unavailable" if exc.code >= 500 else "provider_rejected"
             exc.close()
-            return JiraOutcome("uncertain", message="Jira reconciliation could not complete.")
+            return JiraOutcome("uncertain", message="Jira reconciliation could not complete.", code=code)
         except (OSError, ValueError):
-            return JiraOutcome("uncertain", message="Jira reconciliation could not complete.")
+            return JiraOutcome("uncertain", message="Jira reconciliation could not complete.", code="malformed_response")
 
 
 class JiraIntegrationError(DeliveryError):
@@ -1396,6 +1413,9 @@ class JiraDispatchService:
     _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
     _INTENT = re.compile(r"jintent_[a-f0-9]{32}\Z")
     _ATTEMPT = re.compile(r"jattempt_[a-f0-9]{32}\Z")
+    _EVIDENCE = re.compile(r"revidence_[a-f0-9]{32}\Z")
+    _DECISION = re.compile(r"rdecision_[a-f0-9]{32}\Z")
+    RECONCILIATION_AGE_SECONDS = 15 * 60
 
     def __init__(self, store, env=None, client_factory=JiraClient):
         self.store = store
@@ -1547,6 +1567,286 @@ class JiraDispatchService:
                WHERE a.intent_id = ? ORDER BY a.attempt_number DESC LIMIT 1""", (intent_id,)
         ).fetchone()
 
+    @staticmethod
+    def _latest_reconciliation_evidence(db, attempt_id):
+        return db.execute(
+            "SELECT * FROM jira_reconciliation_evidence WHERE attempt_id = ? ORDER BY id DESC LIMIT 1",
+            (attempt_id,),
+        ).fetchone()
+
+    @staticmethod
+    def _latest_reconciliation_decision(db, attempt_id):
+        return db.execute(
+            "SELECT * FROM jira_reconciliation_decision WHERE attempt_id = ? ORDER BY id DESC LIMIT 1",
+            (attempt_id,),
+        ).fetchone()
+
+    @staticmethod
+    def _age_seconds(created_at):
+        try:
+            parsed = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return 0
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0, int((datetime.now(timezone.utc) - parsed.astimezone(timezone.utc)).total_seconds()))
+
+    @staticmethod
+    def _reconciliation_result(intent, attempt, *, status, resolution, evidence_code,
+                               issue_key=None, issue_url=None, reused=False, decision=None):
+        return {
+            "intent_id": intent["intent_id"], "attempt_id": attempt["attempt_id"],
+            "story_id": intent["story_id"], "marker": intent["marker"],
+            "status": status, "resolution": resolution, "evidence_code": evidence_code,
+            "issue_key": issue_key, "issue_url": issue_url, "decision": decision,
+            "reused": bool(reused),
+        }
+
+    @staticmethod
+    def _evidence_resolution(status, code):
+        if status == "succeeded":
+            return "confirmed_success"
+        if code == "provider_rejected":
+            return "confirmed_failure"
+        if code == "claim_younger_than_15_minutes":
+            return "reconciliation_not_yet_due"
+        if code == "operator_abandon":
+            return "abandoned"
+        return "still_uncertain"
+
+    @staticmethod
+    def _safe_reconciliation_code(value, fallback="malformed_response"):
+        return value if isinstance(value, str) and SAFE_RECONCILIATION_CODE.fullmatch(value) else fallback
+
+    @staticmethod
+    def _validate_rationale(value):
+        if (not isinstance(value, str) or not value.strip() or len(value) > 256
+                or any(ord(char) < 32 for char in value)
+                or re.search(r"(?i)\b(?:secret|password|api[_ -]?key|bearer|credential|document excerpt)\b", value)):
+            raise JiraIntegrationError("invalid_decision", "The reconciliation rationale is invalid or contains restricted content.")
+        return value.strip()
+
+    def _record_reconciliation(self, intent, attempt, *, status, resolution, evidence_code,
+                               actor_ref, request_id, issue_key=None, issue_url=None,
+                               decision=None, rationale=None):
+        """Append one bounded evidence row and optional operator decision."""
+        evidence_code = self._safe_reconciliation_code(evidence_code)
+        if decision is not None:
+            rationale = self._validate_rationale(rationale)
+        evidence_id = "revidence_" + sha256(f"{attempt['attempt_id']}:{request_id}".encode()).hexdigest()[:32]
+        decision_id = "rdecision_" + sha256(f"{attempt['attempt_id']}:{request_id}:decision".encode()).hexdigest()[:32]
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM jira_reconciliation_evidence WHERE attempt_id = ? AND request_id = ?",
+                (attempt["attempt_id"], request_id),
+            ).fetchone()
+            if existing is not None:
+                saved_decision = db.execute(
+                    "SELECT decision, rationale FROM jira_reconciliation_decision WHERE attempt_id = ? AND request_id = ?",
+                    (attempt["attempt_id"], request_id),
+                ).fetchone()
+                if ((decision is None) != (saved_decision is None)
+                        or saved_decision is not None and (saved_decision["decision"] != decision
+                                                           or saved_decision["rationale"] != rationale)):
+                    raise JiraIntegrationError("idempotency_conflict", "The reconciliation request identity is bound to different instructions.")
+                return self._reconciliation_result(
+                    intent, attempt, status=existing["status"],
+                    resolution=self._evidence_resolution(existing["status"], existing["evidence_code"]),
+                    evidence_code=existing["evidence_code"], issue_key=existing["issue_key"],
+                    issue_url=existing["issue_url"], reused=True,
+                    decision=saved_decision["decision"] if saved_decision else None,
+                )
+            db.execute(
+                """INSERT INTO jira_reconciliation_evidence
+                   (evidence_id, workspace_key, intent_id, attempt_id, status, evidence_code,
+                    issue_key, issue_url, actor_ref, request_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (evidence_id, self.store.workspace_key, intent["intent_id"], attempt["attempt_id"],
+                 status, evidence_code, issue_key, issue_url, actor_ref, request_id),
+            )
+            if decision is not None:
+                if decision not in {"hold", "abandon"}:
+                    raise JiraIntegrationError("invalid_decision", "The reconciliation decision is invalid.")
+                db.execute(
+                    """INSERT INTO jira_reconciliation_decision
+                       (decision_id, workspace_key, intent_id, attempt_id, decision, rationale, actor_ref, request_id)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (decision_id, self.store.workspace_key, intent["intent_id"], attempt["attempt_id"],
+                     decision, rationale.strip(), actor_ref, request_id),
+                )
+        return self._reconciliation_result(
+            intent, attempt, status=status, resolution=resolution, evidence_code=evidence_code,
+            issue_key=issue_key, issue_url=issue_url, decision=decision,
+        )
+
+    def _pinned_lookup_client(self, intent, client):
+        if client is not None:
+            client_config = getattr(client, "config", None)
+            if client_config is None or (
+                    (getattr(client_config, "base_url", "") or "").rstrip("/") != intent["site"].rstrip("/")
+                    or getattr(client_config, "project", None) != intent["project_key"]
+                    or getattr(client_config, "issue_type", None) != intent["issue_type"]):
+                raise JiraIntegrationError("target_mismatch", "The Jira client does not match the pinned target.")
+            if not callable(getattr(client, "lookup", None)):
+                raise JiraIntegrationError("unsupported_client", "The Jira reconciliation client cannot perform a lookup.")
+            return client
+        try:
+            current = jira_config_from_env(self.env)
+            if current is None or current.base_url.rstrip("/") != intent["site"].rstrip("/"):
+                raise JiraIntegrationError("pinned_target_unavailable", "The pinned Jira target is unavailable.")
+            config = JiraConfig(
+                intent["site"], current.email, current.api_token, intent["project_key"], intent["issue_type"],
+                credential_version=current.credential_version, project_id=intent["project_id"],
+                issue_type_id=intent["issue_type_id"],
+            )
+            return self.client_factory(config)
+        except JiraIntegrationError:
+            raise
+        except (DeliveryError, KeyError, TypeError, ValueError) as exc:
+            raise JiraIntegrationError("pinned_target_unavailable", "The pinned Jira target is unavailable.") from exc
+
+    def _reconciliation_pin_issue(self, intent, context):
+        """Return the first current-state drift that must keep lookup on hold."""
+        from .workflow import active_stories
+
+        with closing(self.store.connect()) as db:
+            target = db.execute(
+                "SELECT * FROM jira_integration_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+                (self.store.workspace_key,),
+            ).fetchone()
+            mapping = db.execute(
+                "SELECT * FROM jira_mapping_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+                (self.store.workspace_key,),
+            ).fetchone()
+            assessment = db.execute(
+                "SELECT * FROM assessment_revision WHERE workspace_key = ? AND assessment = ? ORDER BY revision DESC LIMIT 1",
+                (self.store.workspace_key, intent["assessment"]),
+            ).fetchone()
+        if target is None or int(target["revision"]) != int(intent["target_revision"]):
+            return "target_changed"
+        if mapping is None or int(mapping["revision"]) != int(intent["mapping_revision"]):
+            return "mapping_changed"
+        if assessment is None or int(assessment["revision"]) != int(intent["assessment_revision"]):
+            return "assessment_changed"
+        try:
+            data = json.loads(assessment["payload"])
+            story = next((item for item in active_stories(data) if str(item.get("id")) == str(intent["story_id"])), None)
+        except (TypeError, ValueError, KeyError):
+            return "assessment_changed"
+        if story is None or JiraMappingService._story_digest(story) != intent["story_digest"]:
+            return "story_changed"
+        for key, pin_name in (("compliance", "compliance_approval_revision"), ("product_approval", "product_approval_revision")):
+            approval = data.get(key)
+            if not isinstance(approval, dict) or approval.get("revision") != intent[pin_name]:
+                return "approval_changed"
+        if (context.membership_version is not None and intent["membership_version"] is not None
+                and int(context.membership_version) != int(intent["membership_version"])):
+            return "access_changed"
+        return None
+
+    def reconcile_intent(self, intent_id, *, context=None, client=None, request_id=None,
+                         decision=None, rationale=None, assessment=None):
+        """Reconcile one durable attempt using lookup-only provider evidence."""
+        current = self._product(context)
+        if not isinstance(intent_id, str) or not self._INTENT.fullmatch(intent_id):
+            raise JiraIntegrationError("not_found", "The requested Jira handoff is unavailable.")
+        if not isinstance(request_id, str) or not self._KEY.fullmatch(request_id):
+            request_id = current.request_id or ("reconcile-" + intent_id[-16:])
+        with closing(self.store.connect()) as db:
+            intent = db.execute(
+                "SELECT * FROM jira_creation_intent WHERE workspace_key = ? AND intent_id = ?",
+                (self.store.workspace_key, intent_id),
+            ).fetchone()
+            if intent is None:
+                raise JiraIntegrationError("not_found", "The requested Jira handoff is unavailable.")
+            if assessment is not None and str(intent["assessment"]) != str(assessment):
+                raise JiraIntegrationError("not_found", "The requested Jira handoff is unavailable.")
+            attempt = self._latest_attempt(db, intent_id)
+            if attempt is None:
+                raise JiraIntegrationError("not_found", "The requested Jira attempt is unavailable.")
+            prior_evidence = self._latest_reconciliation_evidence(db, attempt["attempt_id"])
+            prior_decision = self._latest_reconciliation_decision(db, attempt["attempt_id"])
+        if decision is not None:
+            if decision not in {"hold", "abandon"}:
+                raise JiraIntegrationError("invalid_decision", "The reconciliation decision is invalid.")
+            rationale = self._validate_rationale(rationale)
+            if attempt["outcome_status"] in {"succeeded", "failed"}:
+                raise JiraIntegrationError("terminal_attempt", "A terminal Jira attempt cannot receive a new disposition.")
+            return self._record_reconciliation(
+                intent, attempt, status="held", resolution="abandoned" if decision == "abandon" else "still_uncertain",
+                evidence_code="operator_hold" if decision == "hold" else "operator_abandon",
+                actor_ref=current.identity_ref, request_id=request_id, decision=decision, rationale=rationale,
+            )
+        if prior_evidence is not None and prior_evidence["request_id"] == request_id:
+            return self._record_reconciliation(
+                intent, attempt, status=prior_evidence["status"],
+                resolution=self._evidence_resolution(prior_evidence["status"], prior_evidence["evidence_code"]),
+                evidence_code=prior_evidence["evidence_code"], actor_ref=current.identity_ref,
+                request_id=request_id, issue_key=prior_evidence["issue_key"], issue_url=prior_evidence["issue_url"],
+            )
+        if attempt["outcome_status"] == "succeeded":
+            return self._record_reconciliation(
+                intent, attempt, status="succeeded", resolution="confirmed_success",
+                evidence_code="dispatch_outcome_succeeded", actor_ref=current.identity_ref,
+                request_id=request_id, issue_key=attempt["issue_key"], issue_url=attempt["issue_url"],
+            )
+        if attempt["outcome_status"] == "failed":
+            if attempt["failure_code"] != "provider_rejected":
+                return self._record_reconciliation(
+                    intent, attempt, status="held", resolution="still_uncertain",
+                    evidence_code="failure_requires_verification", actor_ref=current.identity_ref,
+                    request_id=request_id,
+                )
+            return self._record_reconciliation(
+                intent, attempt, status="held", resolution="confirmed_failure",
+                evidence_code=attempt["failure_code"] or "provider_rejected", actor_ref=current.identity_ref,
+                request_id=request_id,
+            )
+        pin_issue = self._reconciliation_pin_issue(intent, current)
+        if pin_issue:
+            return self._record_reconciliation(
+                intent, attempt, status="held", resolution="still_uncertain", evidence_code=pin_issue,
+                actor_ref=current.identity_ref, request_id=request_id,
+            )
+        if self._age_seconds(attempt["created_at"]) < self.RECONCILIATION_AGE_SECONDS:
+            return self._record_reconciliation(
+                intent, attempt, status="in_progress", resolution="reconciliation_not_yet_due",
+                evidence_code="claim_younger_than_15_minutes", actor_ref=current.identity_ref,
+                request_id=request_id,
+            )
+        try:
+            provider = self._pinned_lookup_client(intent, client)
+            result = provider.lookup(intent["marker"])
+        except JiraIntegrationError as exc:
+            if exc.code in {"pinned_target_unavailable", "target_mismatch", "unsupported_client"}:
+                return self._record_reconciliation(
+                    intent, attempt, status="held", resolution="still_uncertain", evidence_code=exc.code,
+                    actor_ref=current.identity_ref, request_id=request_id,
+                )
+            raise
+        except Exception:
+            result = JiraOutcome("uncertain", code="provider_unavailable")
+        if not isinstance(result, JiraOutcome):
+            result = JiraOutcome("uncertain", code="malformed_response")
+        if result.status == "created" and self._safe_key(result.key) and result.key.startswith(intent["project_key"] + "-"):
+            issue_url = f"{intent['site'].rstrip('/')}/browse/{result.key}"
+            return self._record_reconciliation(
+                intent, attempt, status="succeeded", resolution="confirmed_success",
+                evidence_code="unique_match", actor_ref=current.identity_ref, request_id=request_id,
+                issue_key=result.key, issue_url=issue_url,
+            )
+        code = self._safe_reconciliation_code(result.code or ("no_unique_match" if result.status == "not_found" else "ambiguous_or_paginated"))
+        if code == "provider_rejected":
+            return self._record_reconciliation(
+                intent, attempt, status="held", resolution="confirmed_failure", evidence_code=code,
+                actor_ref=current.identity_ref, request_id=request_id,
+            )
+        return self._record_reconciliation(
+            intent, attempt, status="held", resolution="still_uncertain",
+            evidence_code=code, actor_ref=current.identity_ref, request_id=request_id,
+        )
+
     def _claim(self, state, snapshot_id, idempotency_key, request_id, actor_ref):
         fingerprint = self._fingerprint(state, snapshot_id, idempotency_key)
         with closing(self.store.connect()) as db, db:
@@ -1579,6 +1879,8 @@ class JiraDispatchService:
             ).fetchone()
             target = state["target"]
             if prior is not None:
+                prior_attempt = self._latest_attempt(db, prior["intent_id"])
+                prior_decision = self._latest_reconciliation_decision(db, prior_attempt["attempt_id"]) if prior_attempt else None
                 same_pins = all(prior[name] == value for name, value in (
                     ("target_revision", state["snapshot"]["target_revision"]),
                     ("project_id", target["project_id"]), ("site", target["site"]),
@@ -1589,9 +1891,12 @@ class JiraDispatchService:
                     ("marker", state["marker"]),
                 ))
                 if not same_pins:
-                    raise JiraIntegrationError("prior_intent_review", "A prior Jira handoff has changed pins and requires review.")
+                    if (not prior_decision or prior_decision["decision"] != "abandon"
+                            or int(prior["target_revision"]) == int(state["snapshot"]["target_revision"])):
+                        raise JiraIntegrationError("prior_intent_review", "A prior Jira handoff has changed pins and requires review.")
+                    prior = None
                 intent = prior
-            else:
+            if prior is None:
                 material = f"{self.store.workspace_key}:{target['revision']}:{target['project_id']}:{state['assessment']['assessment']}:{state['story_id']}"
                 intent_id = "jintent_" + sha256(material.encode()).hexdigest()[:32]
                 db.execute(
@@ -1612,6 +1917,15 @@ class JiraDispatchService:
                 )
                 intent = db.execute("SELECT * FROM jira_creation_intent WHERE intent_id = ?", (intent_id,)).fetchone()
             latest = self._latest_attempt(db, intent["intent_id"])
+            if latest is not None:
+                reconciled = self._latest_reconciliation_evidence(db, latest["attempt_id"])
+                if reconciled is not None and reconciled["status"] == "succeeded":
+                    return self._row_result(
+                        intent, latest,
+                        {"status": "succeeded", "issue_key": reconciled["issue_key"],
+                         "issue_url": reconciled["issue_url"], "failure_code": None},
+                        reused=True,
+                    )
             if latest is not None and latest["outcome_status"] in {"succeeded", "uncertain"}:
                 return self._row_result(
                     intent, latest,
@@ -1647,7 +1961,7 @@ class JiraDispatchService:
             status, issue_key = "succeeded", result.key
             issue_url, failure_code = f"{target['site'].rstrip('/')}/browse/{issue_key}", None
         elif result.status == "failed":
-            status, issue_key, issue_url, failure_code = "failed", None, None, "provider_rejected"
+            status, issue_key, issue_url, failure_code = "failed", None, None, self._safe_reconciliation_code(result.code, "provider_rejected")
         else:
             status, issue_key, issue_url, failure_code = "uncertain", None, None, "uncertain_provider_result"
         with closing(self.store.connect()) as db, db:
@@ -1711,7 +2025,7 @@ class JiraDispatchService:
                                     issue_type_id=target["issue_type_id"])
                 client = self.client_factory(config)
             except (DeliveryError, JiraIntegrationError, KeyError, TypeError, ValueError):
-                return self._record_outcome(claim, JiraOutcome("failed"))
+                return self._record_outcome(claim, JiraOutcome("failed", code="configuration_unavailable"))
         try:
             payload = claim["state"]["snapshot_item"]["payload"]
             outcome = client.create_payload(payload, claim["state"]["marker"])

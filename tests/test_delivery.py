@@ -113,7 +113,9 @@ class JiraTests(unittest.TestCase):
 
     def test_success_and_reconciliation_use_fixed_endpoints(self):
         opener = FakeOpener({"key": "PROJ-1"}, {
-            "isLast": True, "issues": [{"key": "PROJ-1"}],
+            "isLast": True, "issues": [{"key": "PROJ-1", "fields": {
+                "labels": [self.marker], "project": {"key": "PROJ"}, "issuetype": {"name": "Story"},
+            }}],
         })
         client = JiraClient(self.config, opener)
         self.assertEqual(client.create(self.story, self.marker).url,
@@ -144,7 +146,9 @@ class JiraTests(unittest.TestCase):
                              status, "fixture error", {}, BytesIO(b"response"))
         opener = FakeOpener(error(400), error(429), TimeoutError(), {
             "issues": [], "isLast": True,
-        }, {"issues": [{"key": "PROJ-1"}], "nextPageToken": "more", "isLast": False})
+        }, {"issues": [{"key": "PROJ-1", "fields": {
+            "labels": [self.marker], "project": {"key": "PROJ"}, "issuetype": {"name": "Story"},
+        }}], "nextPageToken": "more", "isLast": False})
         client = JiraClient(self.config, opener)
         self.assertEqual(client.create(self.story, self.marker).status, "failed")
         self.assertEqual(client.create(self.story, self.marker).status, "uncertain")

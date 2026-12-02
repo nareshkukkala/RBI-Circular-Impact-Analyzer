@@ -342,7 +342,7 @@ def record_list(rows, dataset=""):
     )
 
 
-def detail(records, actor, csrf, error="", requested=None):
+def detail(records, actor, csrf, error="", requested=None, store=None, context=None):
     latest = records[0]
     record = next((row for row in records if row["revision"] == requested), latest)
     data = record["data"]
@@ -412,7 +412,7 @@ def detail(records, actor, csrf, error="", requested=None):
                                   form(f"/assessments/{identifier}/{action}", csrf, label, fields, rev) + '</details>')
         output.append("</section>")
     if actor == "product" and editable:
-        output.append(jira_controls(identifier, rev, csrf, data["jira"]))
+        output.append(jira_controls(identifier, rev, csrf, data["jira"], store=store, context=context))
     entries = "".join(
         f'<li><a href="?revision={r["revision"]}">Revision {r["revision"]}</a>'
         f' · {escape(r["event"])} · {escape(r["actor"])} · {escape(r["created"])} UTC</li>'
@@ -426,7 +426,7 @@ def detail(records, actor, csrf, error="", requested=None):
     return "".join(output)
 
 
-def jira_controls(identifier, revision, csrf, attempts):
+def jira_controls(identifier, revision, csrf, attempts, store=None, context=None):
     from .delivery import DeliveryError, jira_config_from_env
 
     history = "".join(
@@ -435,6 +435,45 @@ def jira_controls(identifier, revision, csrf, attempts):
         + "</li>" for key, row in attempts.items()
     )
     body = f"<section><h2>Jira Cloud handoff</h2><ul>{history}</ul>"
+    if store is not None:
+        with store.connect() as db:
+            durable = db.execute(
+                """SELECT i.intent_id, i.story_id, i.marker, a.attempt_id, a.created_at,
+                          o.status AS outcome_status, o.issue_key, o.issue_url,
+                          e.status AS evidence_status, e.evidence_code, e.issue_key AS evidence_issue_key,
+                          COALESCE(e.status, o.status) AS display_status,
+                          COALESCE(e.issue_key, o.issue_key) AS display_issue_key
+                   FROM jira_creation_intent AS i
+                   LEFT JOIN jira_dispatch_attempt AS a ON a.id = (
+                       SELECT MAX(id) FROM jira_dispatch_attempt WHERE intent_id = i.intent_id
+                   )
+                   LEFT JOIN jira_dispatch_outcome AS o ON o.attempt_id = a.attempt_id
+                   LEFT JOIN jira_reconciliation_evidence AS e ON e.id = (
+                       SELECT MAX(id) FROM jira_reconciliation_evidence WHERE attempt_id = a.attempt_id
+                   )
+                   WHERE i.workspace_key = ? AND i.assessment = ?
+                   ORDER BY i.id DESC""",
+                (store.workspace_key, identifier),
+            ).fetchall()
+        if durable:
+            body += "<h3>Durable handoff intents</h3><ul>"
+            for row in durable:
+                state = row["display_status"] or "reconciliation required"
+                reference = f" · {escape(row['display_issue_key'])}" if row["display_issue_key"] else ""
+                body += f"<li>Story {escape(row['story_id'])}: {escape(state)}{reference}"
+                if state in {"uncertain", "held", "in_progress", "reconciliation required"}:
+                    action = f"/assessments/{identifier}/jira_reconcile"
+                    body += (
+                        f'<form method="post" action="{action}"><input type="hidden" name="token" value="{escape(csrf)}">'
+                        f'<input type="hidden" name="revision" value="{revision}"><input type="hidden" name="intent" value="{escape(row["intent_id"])}">'
+                        '<button>Lookup provider evidence</button></form>'
+                    )
+                    body += form(
+                        action, csrf, "Record hold or abandon disposition",
+                        ["intent*", "decision:hold|abandon", "rationale*"], revision,
+                    ).replace('name="intent"', f'name="intent" value="{escape(row["intent_id"])}"', 1)
+                body += "</li>"
+            body += "</ul>"
     body += (
         '<details><summary>Preview and validate approved batch mapping</summary>'
         + form(f"/assessments/{identifier}/jira_mapping_preview", csrf,
@@ -448,7 +487,6 @@ def jira_controls(identifier, revision, csrf, attempts):
     if not config:
         return body + "<p>Direct Jira is disabled. Approved CSV export is available above.</p></section>"
     for action, label in (("jira_preview", "Preview Jira payload"), ("jira_create", "Create Jira issue"),
-                          ("jira_reconcile", "Reconcile uncertain Jira outcome"),
                           ("jira_batch", "Dispatch approved batch and retry definite failures")):
         body += f'<details><summary>{label}</summary>' + form(
             f"/assessments/{identifier}/{action}", csrf, label,

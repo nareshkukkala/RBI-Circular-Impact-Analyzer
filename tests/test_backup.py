@@ -58,6 +58,23 @@ class BackupTests(unittest.TestCase):
                     (source.workspace_key, "jintent_" + "a" * 32, "jattempt_" + "b" * 32, "1-1", "backup-dispatch"),
                 )
                 db.execute(
+                    """INSERT INTO jira_reconciliation_evidence
+                       (evidence_id, workspace_key, intent_id, attempt_id, status, evidence_code,
+                        issue_key, issue_url, actor_ref, request_id)
+                       VALUES (?, ?, ?, ?, 'succeeded', 'unique_match', ?, ?, ?, ?)""",
+                    ("revidence_" + "c" * 32, source.workspace_key, "jintent_" + "a" * 32,
+                     "jattempt_" + "b" * 32, "PROJ-1", "https://sandbox.atlassian.net/browse/PROJ-1",
+                     "local:product", "backup-reconcile"),
+                )
+                db.execute(
+                    """INSERT INTO jira_reconciliation_decision
+                       (decision_id, workspace_key, intent_id, attempt_id, decision, rationale, actor_ref, request_id)
+                       VALUES (?, ?, ?, ?, 'hold', ?, ?, ?)""",
+                    ("rdecision_" + "d" * 32, source.workspace_key, "jintent_" + "a" * 32,
+                     "jattempt_" + "b" * 32, "Provider evidence retained for review.",
+                     "local:product", "backup-decision"),
+                )
+                db.execute(
                     """INSERT INTO jira_dispatch_audit
                        (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
                        VALUES (?, ?, ?, ?, 'outcome_recorded', 'succeeded', ?)""",
@@ -93,6 +110,8 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(manifest["table_counts"]["membership_audit"], 4)
             self.assertEqual(manifest["table_counts"]["jira_creation_intent"], 1)
             self.assertEqual(manifest["table_counts"]["jira_dispatch_outcome"], 1)
+            self.assertEqual(manifest["table_counts"]["jira_reconciliation_evidence"], 1)
+            self.assertEqual(manifest["table_counts"]["jira_reconciliation_decision"], 1)
             self.assertEqual(manifest["assessments"][0]["source_id"], source_id)
             restore_root = root / "restore-target"
             restore_root.mkdir()
@@ -105,6 +124,8 @@ class BackupTests(unittest.TestCase):
                 restored_membership = db.execute("SELECT identity_ref, role FROM workspace_membership WHERE id = ?", (membership.id,)).fetchone()
                 restored_history = db.execute("SELECT COUNT(*) FROM workspace_membership WHERE identity_ref = ?", (membership.identity_ref,)).fetchone()[0]
                 restored_dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
+                restored_evidence = db.execute("SELECT status, evidence_code, issue_key FROM jira_reconciliation_evidence").fetchone()
+                restored_decision = db.execute("SELECT decision, rationale FROM jira_reconciliation_decision").fetchone()
             self.assertEqual(tuple(source_row), (source_id, 1, source.get(source_id, context=context)["digest"]))
             self.assertEqual(drill["status"], "succeeded")
             self.assertEqual(drill["integrity"], 1)
@@ -112,6 +133,8 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(tuple(restored_membership), (membership.identity_ref, "analyst"))
             self.assertEqual(restored_history, 4)
             self.assertEqual(tuple(restored_dispatch), ("succeeded", "PROJ-1"))
+            self.assertEqual(tuple(restored_evidence), ("succeeded", "unique_match", "PROJ-1"))
+            self.assertEqual(tuple(restored_decision), ("hold", "Provider evidence retained for review."))
             with target.connect() as db:
                 restored_row = db.execute("SELECT * FROM artifact WHERE source_id = ?", (source_id,)).fetchone()
             self.assertEqual(read_artifact(target.artifact_store, record_from_row(restored_row), ArtifactScope(target.workspace_key, "source-original", source_id=source_id)), original)

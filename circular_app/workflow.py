@@ -309,8 +309,24 @@ class Workflow:
 
         return JiraMappingService(self.store).snapshot(snapshot_id, context=context)
 
+    def jira_reconcile(self, intent_id, *, context=None, client=None, request_id=None,
+                       decision=None, rationale=None, assessment=None):
+        """Reconcile one durable Jira intent without permitting a provider write."""
+        from .delivery import JiraDispatchService
+
+        return JiraDispatchService(self.store).reconcile_intent(
+            intent_id, context=context, client=client, request_id=request_id,
+            decision=decision, rationale=rationale, assessment=assessment,
+        )
+
     def jira(self, identifier, expected, actor, action, target, client, identity=None, origin="", context=None,
              snapshot_id=None, idempotency_key=None, request_id=None):
+        if action == "jira_reconcile":
+            if actor != "product":
+                raise IntakeError("Only Product can reconcile a Jira handoff.")
+            return self.jira_reconcile(
+                str(target), context=context, client=client, request_id=request_id,
+            )
         from .delivery import correlation_marker
 
         if actor != "product":

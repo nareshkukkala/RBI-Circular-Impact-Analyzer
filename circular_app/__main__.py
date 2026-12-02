@@ -38,6 +38,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "durable_job", "durable_job_stage", "durable_job_audit",
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
+    "jira_reconciliation_evidence", "jira_reconciliation_decision",
 })
 
 
@@ -714,7 +715,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 revision = int(requested) if re.fullmatch(r"[0-9]{1,18}", requested) else None
                 if revision is not None and not any(record["revision"] == revision for record in records):
                     return respond("404 Not Found")
-                return respond("200 OK", page("Assessment", workspace.detail(records, actor, csrf, requested=revision), role=user_role))
+                return respond("200 OK", page("Assessment", workspace.detail(records, actor, csrf, requested=revision, store=store, context=context), role=user_role))
         if method == "POST" and (path == "/assessments" or assessment and assessment[2]):
             try:
                 length = int(env.get("CONTENT_LENGTH") or 0)
@@ -776,6 +777,18 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                             f'<a href="/assessments/{identifier}">Back</a>', role=user_role))
                     if action in {"jira_preview", "jira_create", "jira_batch", "jira_reconcile"}:
                         from .delivery import JiraClient, jira_config_from_env, workspace_origin
+                        if action == "jira_reconcile":
+                            result = workflow.jira_reconcile(
+                                fields.get("intent", ""), context=context, client=None,
+                                request_id=request_marker, decision=fields.get("decision") or None,
+                                rationale=fields.get("rationale") or None, assessment=identifier,
+                            )
+                            emit(logger, "jira.reconciliation", action="reconcile", outcome=result.get("resolution"),
+                                 intent_id=result.get("intent_id"), attempt_id=result.get("attempt_id"),
+                                 failure_code=result.get("evidence_code"), request_id=request_marker)
+                            return respond("303 See Other", extra=(
+                                ("Location", f"/assessments/{identifier}"),
+                            ))
                         config = jira_config_from_env()
                         if not config:
                             raise IntakeError("Direct Jira is disabled. Use approved CSV export.")
@@ -887,7 +900,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             except (IntakeError, JiraIntegrationError, ValueError) as exc:
                 records = workflow.history(identifier, context=context) if identifier else []
                 if records:
-                    return respond("422 Unprocessable Entity", page("Assessment", workspace.detail(records, actor, csrf, str(exc)), role=user_role))
+                    return respond("422 Unprocessable Entity", page("Assessment", workspace.detail(records, actor, csrf, str(exc), store=store, context=context), role=user_role))
                 return respond("422 Unprocessable Entity", page("Assessment unavailable",
                                f'<p role="alert">{escape(str(exc))}</p><a href="/assessments">Back to assessments</a>', role=user_role))
             return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
