@@ -21,12 +21,12 @@ TRANSFER_TABLES = (
     "workspace_membership", "membership_audit",
 )
 TRANSFER_COLUMNS = {
-    "source": ("id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
+    "source": ("id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
     "supplied_source_link": ("source_id", "url"),
     "workspace_identity": ("singleton", "key"),
     "assessment_revision": ("assessment", "revision", "payload", "actor", "event", "created", "workspace_key"),
-    "catalog_revision": ("kind", "id", "version", "payload", "original", "actor", "created"),
-    "pilot_observation": ("id", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "numerator", "denominator", "manual_seconds", "assisted_seconds", "source_pages", "baseline_pages", "actor", "recorded_at"),
+    "catalog_revision": ("kind", "id", "version", "workspace_key", "payload", "original", "actor", "created"),
+    "pilot_observation": ("id", "workspace_key", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "numerator", "denominator", "manual_seconds", "assisted_seconds", "source_pages", "baseline_pages", "actor", "recorded_at"),
     "artifact": ("id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at", "object_bytes"),
     "retention_run": ("id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"),
     "retention_event": ("id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"),
@@ -52,6 +52,23 @@ PRIMARY_KEYS = {
 MEMBERSHIP_IDENTITY = re.compile(r"oidc:[0-9a-f]{32}\Z")
 MEMBERSHIP_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
 MEMBERSHIP_ACTIONS = frozenset({"added", "updated", "deactivated", "reactivated", "legacy_bootstrap"})
+
+
+def _backfill_legacy_ownership(tables, workspace_key):
+    """Upgrade the supported pre-ownership row shape before strict validation."""
+    for table in ("source", "catalog_revision", "pilot_observation"):
+        current_columns = TRANSFER_COLUMNS[table]
+        legacy_columns = tuple(column for column in current_columns if column != "workspace_key")
+        normalized = []
+        for row in tables[table]:
+            if isinstance(row, dict) and tuple(row) == legacy_columns:
+                normalized.append({
+                    column: workspace_key if column == "workspace_key" else row[column]
+                    for column in current_columns
+                })
+            else:
+                normalized.append(row)
+        tables[table] = normalized
 
 
 def _membership_text(value, maximum):
@@ -126,7 +143,7 @@ def _decode(value):
     return value
 
 
-def export_sqlite(source_path, output_path):
+def export_sqlite(source_path, output_path, workspace_key=None):
     """Write an external mode-0600 JSON snapshot without changing the source DB."""
     source_path = Path(source_path)
     output_path = Path(output_path)
@@ -141,12 +158,34 @@ def export_sqlite(source_path, output_path):
     with closing(sqlite3.connect(source_path)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
+        default_identity = db.execute("SELECT key FROM workspace_identity WHERE singleton = 1").fetchone()
+        if not default_identity:
+            raise MigrationError("transfer workspace identity is invalid")
+        selected_workspace = workspace_key or default_identity["key"]
+        if not isinstance(selected_workspace, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", selected_workspace):
+            raise MigrationError("transfer workspace identity is invalid")
         tables = {}
+        workspace_tables = {"source", "catalog_revision", "pilot_observation", "assessment_revision", "artifact",
+                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"}
         for table in TRANSFER_TABLES:
-            rows = db.execute(f'SELECT * FROM "{table}"').fetchall()
+            if table == "workspace_identity":
+                rows = [{"singleton": 1, "key": selected_workspace}]
+            elif table == "supplied_source_link":
+                rows = db.execute(
+                    "SELECT l.* FROM supplied_source_link AS l JOIN source AS s ON s.id = l.source_id WHERE s.workspace_key = ? ORDER BY l.rowid",
+                    (selected_workspace,),
+                ).fetchall()
+            elif table in workspace_tables:
+                rows = db.execute(f'SELECT * FROM "{table}" WHERE workspace_key = ? ORDER BY rowid', (selected_workspace,)).fetchall()
+            else:
+                rows = db.execute(f'SELECT * FROM "{table}" ORDER BY rowid').fetchall()
             tables[table] = []
             for row in rows:
-                record = {key: _encode(row[key]) for key in row.keys()}
+                # Normalize the serialized order so databases upgraded with
+                # ownership columns appended remain portable.
+                record = {key: _encode(row[key]) for key in DB_COLUMNS[table]}
+                if table == "artifact":
+                    record["object_bytes"] = None
                 if table == "artifact":
                     scope = ArtifactScope(row["workspace_key"], row["artifact_type"], row["source_id"], row["assessment"], row["revision"], row["entity"])
                     try:
@@ -210,6 +249,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
             raise MigrationError("transfer workspace identity is invalid")
         target_identity = connection.execute("SELECT singleton, key FROM workspace_identity WHERE singleton = 1").fetchone()
         incoming_key = _decode(identity_rows[0]["key"])
+        _backfill_legacy_ownership(tables, incoming_key)
         _validate_membership_tables(tables, incoming_key)
         if target_identity and target_identity["key"] != incoming_key:
             populated = any(
@@ -231,7 +271,9 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                 if any(not isinstance(column, str) or not column.replace("_", "").isalnum() for column in columns):
                     raise MigrationError("transfer column is invalid")
                 decoded = {column: _decode(row[column]) for column in columns}
-                if table in {"assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"} and decoded.get("workspace_key") != incoming_key:
+                if table in {"source", "catalog_revision", "pilot_observation"} and decoded.get("workspace_key") is None:
+                    decoded["workspace_key"] = incoming_key
+                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"} and decoded.get("workspace_key") != incoming_key:
                     raise MigrationError("transfer workspace ownership is invalid")
                 if table == "artifact":
                     if object_store is None or not isinstance(decoded["object_bytes"], bytes):

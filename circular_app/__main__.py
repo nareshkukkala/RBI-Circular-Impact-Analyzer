@@ -25,6 +25,7 @@ from .inspection import source_view
 from . import workspace
 from .identity import IdentityError, utc_timestamp
 from .telemetry import emit, emit_authentication, emit_request, request_id
+from .authorization import AuthorizationDenied, active_workspace_choices, local_context, resolve_context, denial_evidence
 
 
 _DEFAULT_RETENTION = object()
@@ -49,6 +50,9 @@ content="width=device-width,initial-scale=1"><title>{escape(title)} | Circular I
 *{{box-sizing:border-box}}body{{margin:0;font:15px/1.6 system-ui,sans-serif;color:#182340;background:#f1f3f8}}
 header{{background:#1c2846;color:white;padding:16px clamp(16px,5vw,56px);font-weight:700}}
 header a{{color:white}} main{{max-width:1100px;margin:auto;padding:28px clamp(16px,5vw,56px)}}
+.workspace-picker{{float:right;margin-left:16px;font-weight:400}}.workspace-picker form{{display:flex;align-items:center;gap:6px}}
+.workspace-picker label{{font-size:12px}}.workspace-picker select,.workspace-picker button{{padding:4px 7px;font-size:12px}}
+.workspace-error{{display:block;color:#ffd8d8;font-size:12px}}
 h1{{font-size:clamp(27px,5vw,42px);line-height:1.12;margin:8px 0 18px}}h2{{font-size:20px}}
 a{{color:#3b3a8f;text-underline-offset:3px}}:focus-visible{{outline:3px solid #5748c2;outline-offset:3px}}
 section{{padding:18px 24px;margin:18px 0;background:white;border:1px solid #d6dbe7;border-radius:8px}}
@@ -61,8 +65,8 @@ dt{{font-weight:650}}dd{{margin:0 0 10px;overflow-wrap:anywhere}}pre{{font:inher
 <main><h1>{escape(title)}</h1>{body}</main></body></html>""".encode()
 
 
-def register(store, csrf, error="", url="", saved_sources=(), role=None):
-    entries = store.list()
+def register(store, csrf, error="", url="", saved_sources=(), role=None, context=None):
+    entries = store.list(context=context)
     rows = "".join(
         f'<tr><td><a href="/sources/{entry["id"]}">{escape(entry["title"] or "Title unavailable")}</a>'
         f'<br><small>{escape(entry["reference"] or "Reference unavailable")}</small></td>'
@@ -216,7 +220,7 @@ def uploaded_pdf(env, csrf):
 
 
 
-def pin_catalog(catalog, fields):
+def pin_catalog(catalog, fields, context=None):
     fields.pop("profile_snapshot", None)
     fields.pop("baseline_snapshot", None)
     for kind in ("profile", "baseline"):
@@ -226,7 +230,7 @@ def pin_catalog(catalog, fields):
         if not re.fullmatch(r"[0-9]{1,18}:[0-9]{1,18}", selection):
             raise IntakeError("Choose a saved catalog version.")
         identifier, version = map(int, selection.split(":"))
-        row = catalog.get(kind, identifier, version)
+        row = catalog.get(kind, identifier, version, context=context)
         if not row:
             raise IntakeError("The selected catalog version is unavailable.")
         data = row["data"]
@@ -257,7 +261,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 identity_verifier=None):
     if auth_mode not in {"local", "oidc"} or (auth_mode == "oidc" and identity_verifier is None):
         raise ValueError("Hosted identity configuration is required for OIDC authentication.")
-    workflow = Workflow(store)
+    base_workflow = Workflow(store)
     if audit_retention is _DEFAULT_RETENTION:
         configured_retention = os.environ.get("RBI_AUDIT_RETENTION_DAYS", "")
         if configured_retention and not re.fullmatch(r"[1-9][0-9]{0,3}", configured_retention):
@@ -265,8 +269,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         audit_cutoff = int(configured_retention) if configured_retention else None
     else:
         audit_cutoff = audit_retention
-    catalog, pilot = Catalog(store), Pilot(store)
-    memberships = MembershipStore(store)
+    base_catalog, base_pilot = Catalog(store), Pilot(store)
+    base_memberships = MembershipStore(store)
     accounts = named_accounts or [
         Account(role, role, secret) for role, secret in {"analyst": password, **(reviewer_passwords or {})}.items()
     ]
@@ -279,9 +283,21 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         account = None
         identity = None
         membership = None
+        context = None
+        workspace_choices = ()
+        selection_fields = None
+        store = base_workflow.store
+        workflow = base_workflow
+        catalog, pilot = base_catalog, base_pilot
+        memberships = base_memberships
 
         def respond(status, body=b"", content_type="text/html; charset=utf-8", extra=(), inline_pdf=False):
             status_code = int(status.split(" ", 1)[0])
+            if account and workspace_choices and content_type.startswith("text/html"):
+                picker = workspace.workspace_selector(workspace_choices, context.workspace_key if context else "", csrf)
+                body = body.replace(b"</header>", picker.encode() + b"</header>", 1)
+            if account and context and auth_mode == "oidc":
+                extra = (*extra, ("Set-Cookie", f"workspace_key={context.workspace_key}; Path=/; HttpOnly; SameSite=Lax"))
             start(status, [
                 ("Content-Type", content_type), ("Content-Length", str(len(body))),
                 ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
@@ -330,41 +346,85 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         try:
             if auth_mode == "oidc":
                 identity = identity_verifier.verify(authorization)
-                membership = memberships.resolve(identity.identity_reference, identity.issuer)
-                if membership is None and memberships.has_history(identity.identity_reference):
-                    raise IdentityError
-                if membership is None:
+                if method == "POST" and path == "/workspace/select":
+                    try:
+                        selection_fields = urlencoded(env, 512)
+                    except ValueError:
+                        selection_fields = {}
+                    requested_workspace = selection_fields.get("workspace_key", "").strip() or None
+                else:
+                    requested_workspace = env.get("HTTP_X_WORKSPACE_KEY", "").strip() or None
+                    if requested_workspace is None:
+                        for cookie in env.get("HTTP_COOKIE", "").split(";"):
+                            name, separator, value = cookie.strip().partition("=")
+                            if name == "workspace_key" and separator and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+                                requested_workspace = value
+                                break
+                workspace_choices = active_workspace_choices(store, identity.identity_reference, identity.issuer)
+                try:
+                    context = resolve_context(store, identity.identity_reference, identity.issuer,
+                                              requested_workspace, request_id=request_marker)
+                except AuthorizationDenied as selection_error:
+                    if selection_error.code == "workspace_selection_required" and len(workspace_choices) > 1:
+                        return respond("200 OK", page("Select workspace", workspace.workspace_selector(
+                            workspace_choices, requested_workspace or "", csrf,
+                            "Choose a workspace to continue."), show_logout=True))
+                    if requested_workspace and len(workspace_choices) > 1:
+                        return respond("200 OK", page("Select workspace", workspace.workspace_selector(
+                            workspace_choices, "", csrf,
+                            "That workspace is no longer available. Choose an active workspace."), show_logout=True))
+                    membership = memberships.resolve(identity.identity_reference, identity.issuer)
+                    if membership is not None or memberships.has_history(identity.identity_reference) or requested_workspace:
+                        raise IdentityError
                     legacy_account = account_for_identity(accounts, identity)
                     if legacy_account is None:
                         raise IdentityError
                     membership = memberships.bootstrap_legacy(identity, legacy_account, request_marker)
-                if membership is None:
+                    if membership is None:
+                        raise IdentityError
+                    context = resolve_context(store, identity.identity_reference, identity.issuer,
+                                              requested_workspace, request_id=request_marker)
+                if context is None:
                     raise IdentityError
-                account = membership.as_account()
+                membership = memberships.resolve(context.identity_ref, context.issuer)
+                account = Account(context.identity_ref, context.role, "", context.entities, context.identity_ref)
                 env["circular.identity"] = identity
                 env["circular.identity_reference"] = identity.identity_reference
                 emit_authentication(logger, request_marker, identity.identity_reference, "authenticated", utc_timestamp())
             else:
                 account = authenticate(accounts, authorization)
                 identity_reference = f"local:{account.name}" if account else None
+                if account:
+                    context = local_context(store, account, request_id=request_marker)
                 emit_authentication(logger, request_marker, identity_reference,
                                     "authenticated" if account else "denied", utc_timestamp())
-        except IdentityError as error:
-            emit_authentication(logger, request_marker, None, error.outcome, utc_timestamp())
+        except (IdentityError, AuthorizationDenied) as error:
+            emit_authentication(logger, request_marker, None, getattr(error, "outcome", "denied"), utc_timestamp())
+            emit(logger, "authorization.denied", **denial_evidence(error, request_marker))
         if account is None:
             if auth_mode == "oidc":
                 return respond("401 Unauthorized", page("Sign in", "<p>Authentication required.</p>", show_logout=False),
                                extra=(("WWW-Authenticate", "Bearer"),))
             return respond("401 Unauthorized", page("Sign in", "<p>Use the local analyst credentials.</p>", show_logout=False),
                            extra=(("WWW-Authenticate", 'Basic realm="Circular workspace"'),))
+        if context.workspace_key != store.workspace_key:
+            store = store.scoped(context.workspace_key)
+            workflow = Workflow(store)
+            catalog, pilot = Catalog(store), Pilot(store)
+            memberships = MembershipStore(store)
+            membership = memberships.resolve(context.identity_ref, context.issuer)
+        if path == "/workspace/select":
+            if not selection_fields or not compare_digest(selection_fields.get("token", "").encode(), csrf.encode()):
+                return respond("403 Forbidden")
+            return respond("303 See Other", extra=(("Location", "/"),))
         actor = account.role
         user_role = account.role
         restricted = account.entities is not None or actor == "audit"
         visible_histories = {}
         if restricted:
-            for row in workflow.records():
+            for row in workflow.records(context=context):
                 if account.permits(row["data"]["entity"]):
-                    history = [revision for revision in workflow.history(row["assessment"], visible_days=audit_cutoff if actor == "audit" else None)
+                    history = [revision for revision in workflow.history(row["assessment"], visible_days=audit_cutoff if actor == "audit" else None, context=context)
                                if account.permits(revision["data"]["entity"])
                                and (actor != "audit" or revision["data"]["compliance"])]
                     if history:
@@ -450,24 +510,25 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         if restricted and path == "/":
             return respond("303 See Other", extra=(("Location", "/assessments"),))
         if method == "GET" and path == "/":
-            return respond("200 OK", register(store, csrf))
+            return respond("200 OK", register(store, csrf, context=context))
         if path == "/assessments" and method == "GET":
             try:
                 filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=10))
             except ValueError:
                 return respond("400 Bad Request", page("Invalid filters", '<a href="/assessments">Reset filters</a>'))
-            return respond("200 OK", page("Assessments", workspace.register(workflow, [source for source in store.list() if not restricted or source["id"] in source_ids],
+            return respond("200 OK", page("Assessments", workspace.register(workflow, [source for source in store.list(context=context) if not restricted or source["id"] in source_ids],
                                                           actor, csrf, filters,
                                                           records=access_records, catalog=catalog if not restricted else None,
-                                                          membership_settings=auth_mode == "oidc" and membership.is_workspace_admin), role=user_role))
+                                                          membership_settings=auth_mode == "oidc" and membership is not None and membership.is_workspace_admin,
+                                                          context=context), role=user_role))
         if path in {"/catalog", "/catalog/profile", "/catalog/baseline", "/catalog/baseline_pdf", "/pilot"}:
             if restricted:
                 return respond("404 Not Found")
             is_pilot = path == "/pilot"
             def render(service, role, csrf_token, error=""):
                 if is_pilot:
-                    return workspace.pilot_page(service, role, csrf_token, error, workflow.activity_metrics())
-                return workspace.settings(service, role, csrf_token, error)
+                    return workspace.pilot_page(service, role, csrf_token, error, workflow.activity_metrics(context=context), context=context)
+                return workspace.settings(service, role, csrf_token, error, context=context)
             service = pilot if is_pilot else catalog
             heading = "Pilot scorecard" if is_pilot else "Profiles and baselines"
             if method == "GET" and path in {"/catalog", "/pilot"}:
@@ -488,12 +549,12 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
                             raise PermissionError
                     if is_pilot:
-                        pilot.record(fields, actor, identity=account.name)
+                        pilot.record(fields, actor, identity=account.name, context=context)
                     else:
                         kind = "profile" if path.endswith("/profile") else "baseline"
                         catalog.save(kind, fields, actor, int(fields["record_id"]) if fields.get("record_id") else None,
                                      int(fields["expected"]) if fields.get("expected") else None,
-                                     identity=account.name)
+                                     identity=account.name, context=context)
                 except PermissionError:
                     return respond("403 Forbidden")
                 except (IntakeError, ValueError) as exc:
@@ -504,7 +565,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             return respond("404 Not Found")
         if assessment and method == "GET" and not assessment[2]:
             assessment_id = int(assessment[1])
-            records = visible_histories[assessment_id] if restricted else workflow.history(assessment_id)
+            records = visible_histories[assessment_id] if restricted else workflow.history(assessment_id, context=context)
             if records:
                 requested = env.get("QUERY_STRING", "").removeprefix("revision=")
                 revision = int(requested) if re.fullmatch(r"[0-9]{1,18}", requested) else None
@@ -529,13 +590,13 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 if identifier is None:
                     if actor != "analyst" or restricted:
                         raise IntakeError("A workspace-wide Analyst must create assessments.")
-                    pin_catalog(catalog, fields)
-                    identifier = workflow.create(int(fields.get("source_id", 0)), fields, account.name)
+                    pin_catalog(catalog, fields, context=context)
+                    identifier = workflow.create(int(fields.get("source_id", 0)), fields, account.name, context=context)
                 else:
                     action = assessment[2]
                     if action == "preview_csv":
                         from .delivery import csv_export, csv_mapping_from_env
-                        history = workflow.history(identifier)
+                        history = workflow.history(identifier, context=context)
                         if (actor not in {"analyst", "product"} or not history
                                 or history[0]["revision"] != int(fields.get("revision", 0))
                                 or not history[0]["data"]["product_approval"]):
@@ -555,10 +616,10 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         expected = int(fields.get("revision", 0))
                         if action == "jira_batch":
                             workflow.jira_batch(identifier, expected, actor, client,
-                                                identity=account.name, origin=origin)
+                                                identity=account.name, origin=origin, context=context)
                             return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
                         result = workflow.jira(identifier, expected, actor, action,
-                                               fields.get("story", ""), client, identity=account.name, origin=origin)
+                                               fields.get("story", ""), client, identity=account.name, origin=origin, context=context)
                         if action == "jira_preview":
                             return respond("200 OK", page("Jira payload preview",
                                 f'<pre>{escape(json.dumps(result, indent=2))}</pre><a href="/assessments/{identifier}">Back</a>', role=user_role))
@@ -570,7 +631,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     if action == "repin" and restricted:
                         return respond("403 Forbidden")
                     if action == "submit":
-                        history = workflow.history(identifier)
+                        history = workflow.history(identifier, context=context)
                         entity = history[0]["data"]["entity"] if history else ""
                         reviewer = fields.get("reviewer")
                         if auth_mode == "oidc":
@@ -585,14 +646,14 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     if action == "revise":
                         fields.pop("profile_snapshot", None)
                         fields.pop("baseline_snapshot", None)
-                        history = workflow.history(identifier)
+                        history = workflow.history(identifier, context=context)
                         if history and not restricted:
                             before = history[0]["data"]
                             for kind in ("profile", "baseline"):
                                 if not fields.get(kind) and not fields.get(kind + "_pin"):
                                     fields[kind] = before[kind]
                             fields.setdefault("product", before["product"])
-                            pin_catalog(catalog, fields)
+                            pin_catalog(catalog, fields, context=context)
                             if (fields.get("entity", before["entity"]) != before["entity"]
                                     or fields["product"] != before["product"]):
                                 raise IntakeError("Create a separate assessment for a different scope.")
@@ -600,7 +661,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                                 if not fields.get(kind + "_snapshot") and fields[kind] == before[kind]:
                                     fields[kind + "_snapshot"] = before.get(kind + "_snapshot")
                     data = workflow.mutate(identifier, int(fields.get("revision", 0)), actor, action, fields,
-                                           identity=account.name)
+                                           identity=account.name, context=context)
                     if action == "export_report":
                         report = {key: value for key, value in data.items() if key not in {"source_text", "baseline"}}
                         for kind in ("profile_snapshot", "baseline_snapshot"):
@@ -629,7 +690,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         return respond("200 OK", csv_export(stories, export["mapping"]), "text/csv; charset=utf-8",
                                        extra=(("Content-Disposition", 'attachment; filename="stories.csv"'),))
             except (IntakeError, ValueError) as exc:
-                records = workflow.history(identifier) if identifier else []
+                records = workflow.history(identifier, context=context) if identifier else []
                 if records:
                     return respond("422 Unprocessable Entity", page("Assessment", workspace.detail(records, actor, csrf, str(exc)), role=user_role))
                 return respond("422 Unprocessable Entity", page("Assessment unavailable",
@@ -644,37 +705,37 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     raise ValueError
                 data = parse_qs(env["wsgi.input"].read(length).decode("utf-8"), max_num_fields=5)
             except ValueError:
-                return respond("400 Bad Request", register(store, csrf, "Invalid import request."))
+                return respond("400 Bad Request", register(store, csrf, "Invalid import request.", context=context))
             if not compare_digest(data.get("token", [""])[0].encode(), csrf.encode()):
                 return respond("403 Forbidden", page("Import unavailable", "<p>Reload the register and try again.</p>", role=user_role))
             try:
                 url = data.get("url", [""])[0].strip()
                 issuer = publisher(url)
                 final_url, media, raw = retrieve(url)
-                source_id, created = store.save(url, final_url, issuer, media, raw)
+                source_id, created = store.save(url, final_url, issuer, media, raw, context=context)
             except ArtifactError:
-                return respond("503 Service Unavailable", register(store, csrf, "Document storage is temporarily unavailable.", url))
+                return respond("503 Service Unavailable", register(store, csrf, "Document storage is temporarily unavailable.", url, context=context))
             except PublisherRefused as exc:
                 return respond("422 Unprocessable Entity",
-                               register(store, csrf, str(exc), url, store.saved_sources_for_url(url)))
+                               register(store, csrf, str(exc), url, store.saved_sources_for_url(url, context=context), context=context))
             except IntakeError as exc:
-                return respond("422 Unprocessable Entity", register(store, csrf, str(exc), url))
+                return respond("422 Unprocessable Entity", register(store, csrf, str(exc), url, context=context))
             suffix = "" if created else "?duplicate=1"
             return respond("303 See Other", extra=(("Location", f"/sources/{source_id}{suffix}"),))
         if method == "POST" and path == "/uploads":
             try:
                 filename, raw, supplied_url = uploaded_pdf(env, csrf)
                 source_id, created = store.save(
-                    filename, f"upload:{filename}", "Customer supplied", "application/pdf", raw
+                    filename, f"upload:{filename}", "Customer supplied", "application/pdf", raw, context=context
                 )
                 if supplied_url:
-                    store.link_supplied_url(source_id, supplied_url)
+                    store.link_supplied_url(source_id, supplied_url, context=context)
             except PermissionError:
                 return respond("403 Forbidden", page("Upload unavailable", "<p>Reload the register and try again.</p>", role=user_role))
             except ArtifactError:
-                return respond("503 Service Unavailable", register(store, csrf, "Document storage is temporarily unavailable."))
+                return respond("503 Service Unavailable", register(store, csrf, "Document storage is temporarily unavailable.", context=context))
             except IntakeError as exc:
-                return respond("422 Unprocessable Entity", register(store, csrf, str(exc)))
+                return respond("422 Unprocessable Entity", register(store, csrf, str(exc), context=context))
             suffix = "" if created else "?duplicate=1"
             return respond("303 See Other", extra=(("Location", f"/sources/{source_id}{suffix}"),))
         extract_match = re.fullmatch(r"/sources/([0-9]{1,18})/extract", path)
@@ -690,17 +751,17 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 return respond("403 Forbidden")
             source_id = int(extract_match[1])
             try:
-                if store.extract_pdf(source_id):
+                if store.extract_pdf(source_id, context=context):
                     return respond("303 See Other", extra=(("Location", f"/sources/{source_id}"),))
             except IntakeError as exc:
-                return respond("422 Unprocessable Entity", details(store.get(source_id), False, csrf, str(exc), store.supplied_urls(source_id)))
+                return respond("422 Unprocessable Entity", details(store.get(source_id, context=context), False, csrf, str(exc), store.supplied_urls(source_id, context=context)))
             except ArtifactError:
-                return respond("503 Service Unavailable", details(store.get(source_id), False, csrf, "Document storage is temporarily unavailable.", store.supplied_urls(source_id)))
+                return respond("503 Service Unavailable", details(store.get(source_id, context=context), False, csrf, "Document storage is temporarily unavailable.", store.supplied_urls(source_id, context=context)))
         match = re.fullmatch(r"/sources/([0-9]{1,18})(/original|/preview)?", path)
         if method == "GET" and match:
             if restricted and int(match[1]) not in source_ids:
                 return respond("404 Not Found")
-            source = store.get(int(match[1]))
+            source = store.get(int(match[1]), context=context)
             if source:
                 with closing(store.connect()) as db:
                     artifact_row = db.execute(
@@ -710,7 +771,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                 if artifact_row:
                     try:
                         artifact = record_from_row(artifact_row)
-                        original = read_artifact(store.artifact_store, artifact, ArtifactScope(store.workspace_key, "source-original", source_id=source["id"]))
+                        original = read_artifact(store.artifact_store, artifact, ArtifactScope(store.workspace_key, "source-original", source_id=source["id"]), context=context)
                     except ArtifactError:
                         return respond("503 Service Unavailable")
                 else:
@@ -725,7 +786,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     return respond("200 OK", original, "application/octet-stream",
                                    extra=(("Content-Disposition", f'attachment; filename="source-{source["id"]}.{extension}"'),))
                 return respond("200 OK", details(source, env.get("QUERY_STRING") == "duplicate=1", csrf,
-                                                 supplied_urls=store.supplied_urls(source["id"])))
+                                                 supplied_urls=store.supplied_urls(source["id"], context=context)))
         return respond("404 Not Found", page("Page unavailable", "<p>Open a publication from the register.</p>", role=user_role))
 
     def app(env, start):
@@ -733,6 +794,16 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         env["circular.request_id"] = marker
         try:
             return handle(env, start)
+        except AuthorizationDenied as error:
+            emit(logger, "authorization.denied", **denial_evidence(error, marker))
+            body = b"Page unavailable.\n"
+            start("404 Not Found", [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"), ("X-Request-ID", marker),
+                ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+            ])
+            return [body]
         except Exception:
             method, path = env.get("REQUEST_METHOD", ""), env.get("PATH_INFO", "")
             start("500 Internal Server Error", [

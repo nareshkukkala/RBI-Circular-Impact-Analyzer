@@ -131,6 +131,11 @@ class MigrationTests(unittest.TestCase):
             legacy = json.loads(snapshot.read_text(encoding="utf-8"))
             legacy["schema_version"] = CURRENT_SCHEMA_VERSION - 1
             legacy["tables"].pop("recovery_drill")
+            for table in ("source", "catalog_revision", "pilot_observation"):
+                legacy["tables"][table] = [
+                    {column: value for column, value in row.items() if column != "workspace_key"}
+                    for row in legacy["tables"][table]
+                ]
             legacy_snapshot = root / "legacy-transfer.json"
             legacy_snapshot.write_text(json.dumps(legacy), encoding="utf-8")
             legacy_snapshot.chmod(0o600)

@@ -7,6 +7,7 @@ import re
 from statistics import median
 
 from .sources import IntakeError
+from .authorization import require_context
 
 
 MEASURES = {
@@ -39,9 +40,10 @@ class Pilot:
     def __init__(self, store):
         self.store = store
 
-    def record(self, fields, actor, identity=None):
+    def record(self, fields, actor, identity=None, context=None):
         if actor not in {"compliance", "product"}:
             raise IntakeError("Only Compliance or Product can record pilot observations.")
+        require_context(context, self.store, roles={actor})
         benchmark = code(fields, "benchmark")
         segment = code(fields, "segment")
         issuer, quality, track = (code(fields, name, optional=True)
@@ -73,26 +75,29 @@ class Pilot:
         with closing(self.store.connect()) as db, db:
             insert_sql = """
                 INSERT OR IGNORE INTO pilot_observation
-                    (benchmark, segment, issuer, quality, track, metric, blocker,
+                    (workspace_key, benchmark, segment, issuer, quality, track, metric, blocker,
                     numerator, denominator, manual_seconds, assisted_seconds, source_pages, baseline_pages, actor)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
             if getattr(self.store, "dialect", "sqlite") == "postgres":
                 insert_sql += " RETURNING id"
-            cursor = db.execute(insert_sql, (benchmark, segment, issuer, quality, track, metric, blocker,
+            cursor = db.execute(insert_sql, (self.store.workspace_key, benchmark, segment, issuer, quality, track, metric, blocker,
                                               numerator, denominator, manual, assisted, source_pages, baseline_pages, identity or actor))
             if cursor.rowcount != 1:
                 raise IntakeError("This benchmark already has an observation for the selected measure and segment.")
             return cursor.fetchone()[0] if getattr(self.store, "dialect", "sqlite") == "postgres" else cursor.lastrowid
 
-    def entries(self):
+    def entries(self, context=None):
+        current = require_context(context, self.store)
         with closing(self.store.connect()) as db:
-            return [dict(row) for row in db.execute(
-                "SELECT * FROM pilot_observation ORDER BY id DESC"
+            rows = [dict(row) for row in db.execute(
+                "SELECT * FROM pilot_observation WHERE workspace_key = ? ORDER BY id DESC",
+                (self.store.workspace_key,)
             )]
+        return rows if current.permits() else []
 
-    def scorecard(self):
-        rows = self.entries()
+    def scorecard(self, context=None):
+        rows = self.entries(context=context)
         segments = defaultdict(list)
         dimensions = {name: defaultdict(list) for name in ("issuer", "quality", "track")}
         for row in rows:

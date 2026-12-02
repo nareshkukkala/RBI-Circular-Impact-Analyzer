@@ -169,14 +169,14 @@ def _manifest(snapshot, snapshot_bytes, created_at):
     if len(identity) != 1 or not isinstance(identity[0].get("key"), str):
         raise BackupError("backup workspace identity is invalid")
     workspace_key = identity[0]["key"]
-    for table in ("assessment_revision", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"):
+    for table in ("source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit"):
         for row in tables.get(table, []):
             if row.get("workspace_key") != workspace_key:
                 raise BackupError("backup workspace ownership is invalid")
     sources = []
     for row in tables.get("source", []):
         raw = _decode_snapshot_bytes(row.get("raw"))
-        if not isinstance(row.get("digest"), str) or hashlib.sha256(raw).hexdigest() != row["digest"]:
+        if not isinstance(row.get("workspace_key"), str) or row.get("workspace_key") != workspace_key or not isinstance(row.get("digest"), str) or hashlib.sha256(raw).hexdigest() != row["digest"]:
             raise BackupError("backup source digest is invalid")
         sources.append({"id": row.get("id"), "version": row.get("version"), "digest": row.get("digest")})
     artifacts = []
@@ -237,7 +237,7 @@ def _validate_bundle(path, hmac_key):
     return directory, snapshot_path, snapshot, manifest
 
 
-def create_backup(source_path, destination, hmac_key):
+def create_backup(source_path, destination, hmac_key, workspace_key=None):
     source_path = Path(source_path)
     if not source_path.is_absolute() or source_path.is_symlink() or not source_path.is_file():
         raise BackupError("source workspace database is unavailable")
@@ -253,7 +253,7 @@ def create_backup(source_path, destination, hmac_key):
         raise BackupError("backup destination is unavailable") from exc
     snapshot_path = staging / "workspace.json"
     try:
-        export_sqlite(source_path, snapshot_path)
+        export_sqlite(source_path, snapshot_path, workspace_key=workspace_key)
         snapshot_bytes = snapshot_path.read_bytes()
         manifest = _manifest(json.loads(snapshot_bytes.decode("utf-8")), snapshot_bytes, _utc_now())
         _write_private(staging / "manifest.json", json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8"))
@@ -299,7 +299,8 @@ def _verify_restored(store, snapshot, manifest):
                     content = store.artifact_store.get(row["storage_key"], ArtifactScope(row["workspace_key"], row["artifact_type"], row["source_id"], row["assessment"], row["revision"], row["entity"]), row["object_version"])
                     row["object_bytes"] = content
             restored_tables[table] = rows
-        if _table_hashes(restored_tables) != manifest["table_hashes"]:
+        actual_hashes = _table_hashes(restored_tables)
+        if actual_hashes != manifest["table_hashes"]:
             raise BackupError("restored relational history does not match manifest")
         for expected in manifest["sources"]:
             row = db.execute("SELECT id, version, digest FROM source WHERE id = ?", (expected["id"],)).fetchone()
@@ -399,6 +400,7 @@ def main(argv=None):
     create = subparsers.add_parser("create")
     create.add_argument("--sqlite", required=True, type=Path)
     create.add_argument("--output", required=True, type=Path)
+    create.add_argument("--workspace-key")
     restore = subparsers.add_parser("restore")
     restore.add_argument("--backup", required=True, type=Path)
     restore.add_argument("--sqlite", required=True, type=Path)
@@ -408,7 +410,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         key = _read_key_file(args.hmac_key_file)
-        result = create_backup(args.sqlite, args.output, key) if args.command == "create" else restore_backup(args.backup, args.sqlite, args.operator_action, key)
+        result = create_backup(args.sqlite, args.output, key, args.workspace_key) if args.command == "create" else restore_backup(args.backup, args.sqlite, args.operator_action, key)
     except (BackupError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, sort_keys=True))

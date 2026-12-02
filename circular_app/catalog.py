@@ -6,6 +6,7 @@ import re
 
 from .pdf import format_pdf_pages, pdf_page_sections, read_pdf
 from .sources import IntakeError, MAX_BYTES
+from .authorization import require_context
 
 
 KINDS = {
@@ -116,7 +117,7 @@ class Catalog:
     def __init__(self, store):
         self.store = store
 
-    def save(self, kind, fields, actor, record_id=None, expected=None, identity=None):
+    def save(self, kind, fields, actor, record_id=None, expected=None, identity=None, context=None):
         if kind not in KINDS:
             raise IntakeError("Choose a profile or baseline.")
         if actor not in KINDS[kind]:
@@ -126,6 +127,7 @@ class Catalog:
             original = None
         else:
             data, original = baseline_data(fields)
+        require_context(context, self.store, entity=data.get("entity"), roles={actor})
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if record_id is None:
@@ -135,8 +137,8 @@ class Catalog:
                 version = 1
             else:
                 latest, = db.execute(
-                    "SELECT MAX(version) FROM catalog_revision WHERE kind = ? AND id = ?",
-                    (kind, record_id),
+                    "SELECT MAX(version) FROM catalog_revision WHERE workspace_key = ? AND kind = ? AND id = ?",
+                    (self.store.workspace_key, kind, record_id),
                 ).fetchone()
                 if latest is None:
                     raise IntakeError("Choose a saved catalog record.")
@@ -144,45 +146,68 @@ class Catalog:
                     raise IntakeError("This catalog record changed. Reload the current version.")
                 version = latest + 1
             db.execute(
-                "INSERT INTO catalog_revision (kind,id,version,payload,original,actor) VALUES (?,?,?,?,?,?)",
-                (kind, record_id, version, json.dumps(data, ensure_ascii=False), original, identity or actor),
+                "INSERT INTO catalog_revision (workspace_key,kind,id,version,payload,original,actor) VALUES (?,?,?,?,?,?,?)",
+                (self.store.workspace_key, kind, record_id, version, json.dumps(data, ensure_ascii=False), original, identity or actor),
             )
             row = db.execute(
                 "SELECT kind,id,version,payload,actor,created FROM catalog_revision "
-                "WHERE kind=? AND id=? AND version=?", (kind, record_id, version),
+                "WHERE workspace_key=? AND kind=? AND id=? AND version=?", (self.store.workspace_key, kind, record_id, version),
             ).fetchone()
         return decode(row)
 
-    def list(self, kind):
+    def list(self, kind, context=None):
+        current = require_context(context, self.store)
         with closing(self.store.connect()) as db:
-            return [decode(row) for row in db.execute("""
+            rows = [decode(row) for row in db.execute("""
                 SELECT kind,id,version,payload,actor,created FROM catalog_revision AS latest
-                WHERE kind=? AND version=(
+                WHERE workspace_key=? AND kind=? AND (? IS NULL OR version=?) AND version=(
                     SELECT MAX(version) FROM catalog_revision
-                    WHERE kind=latest.kind AND id=latest.id
+                    WHERE workspace_key=latest.workspace_key AND kind=latest.kind AND id=latest.id
                 ) ORDER BY id
-            """, (kind,))]
+            """, (self.store.workspace_key, kind, current.revision, current.revision))]
+        visible = []
+        for row in rows:
+            row_context = require_context(current, self.store, revision=row["version"])
+            if row_context.permits(row["data"].get("entity")):
+                visible.append(row)
+        return visible
 
-    def get(self, kind, record_id, version=None):
+    def get(self, kind, record_id, version=None, context=None):
+        current = require_context(context, self.store, revision=version)
         with closing(self.store.connect()) as db:
             row = db.execute(
                 "SELECT kind,id,version,payload,actor,created FROM catalog_revision "
-                "WHERE kind=? AND id=? AND (? IS NULL OR version=?) ORDER BY version DESC LIMIT 1",
-                (kind, record_id, version, version),
+                "WHERE workspace_key=? AND kind=? AND id=? AND (? IS NULL OR version=?) ORDER BY version DESC LIMIT 1",
+                (self.store.workspace_key, kind, record_id, version, version),
             ).fetchone()
-        return decode(row) if row else None
+        result = decode(row) if row else None
+        if result:
+            require_context(current, self.store, entity=result["data"].get("entity"), revision=result["version"])
+        return result
 
-    def history(self, kind, record_id):
+    def history(self, kind, record_id, context=None, revision=None):
+        current = require_context(context, self.store, revision=revision)
         with closing(self.store.connect()) as db:
-            return [decode(row) for row in db.execute(
+            rows = [decode(row) for row in db.execute(
                 "SELECT kind,id,version,payload,actor,created FROM catalog_revision "
-                "WHERE kind=? AND id=? ORDER BY version DESC", (kind, record_id),
+                "WHERE workspace_key=? AND kind=? AND id=? AND (? IS NULL OR version=?) ORDER BY version DESC",
+                (self.store.workspace_key, kind, record_id, revision if revision is not None else current.revision,
+                 revision if revision is not None else current.revision),
             )]
+        visible = []
+        for row in rows:
+            row_context = require_context(current, self.store, revision=row["version"])
+            if row_context.permits(row["data"].get("entity")):
+                visible.append(row)
+        return visible
 
-    def original(self, kind, record_id, version):
+    def original(self, kind, record_id, version, context=None):
+        current = require_context(context, self.store, revision=version)
         with closing(self.store.connect()) as db:
             row = db.execute(
-                "SELECT original FROM catalog_revision WHERE kind=? AND id=? AND version=?",
-                (kind, record_id, version),
+                "SELECT * FROM catalog_revision WHERE workspace_key=? AND kind=? AND id=? AND version=?",
+                (self.store.workspace_key, kind, record_id, version),
             ).fetchone()
+        if row:
+            require_context(current, self.store, entity=json.loads(row["payload"]).get("entity"), revision=row["version"])
         return row["original"] if row else None

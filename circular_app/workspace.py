@@ -85,7 +85,28 @@ def register_link():
     return '<p><a href="/assessments">Open assessment workspace</a></p>'
 
 
-def register(flow, sources, actor, csrf, filters, records=None, catalog=None, membership_settings=False):
+def workspace_selector(choices, selected, csrf, error=""):
+    """Render a user-visible workspace choice without making it a grant."""
+    if len(choices) < 2:
+        return ""
+    options = "".join(
+        f'<option value="{escape(item["workspace_key"])}"'
+        f'{" selected" if item["workspace_key"] == selected else ""}>'
+        f'{escape(item["workspace_key"])} · {escape(item["role"])}</option>'
+        for item in choices
+    )
+    alert = f'<span role="alert" class="workspace-error">{escape(error)}</span>' if error else ""
+    return (
+        '<div class="workspace-picker"><form method="post" action="/workspace/select">'
+        f'<input type="hidden" name="token" value="{escape(csrf)}">'
+        '<label for="workspace-key">Workspace</label>'
+        f'<select id="workspace-key" name="workspace_key">{options}</select>'
+        '<button type="submit">Use workspace</button>'
+        f'{alert}</form></div>'
+    )
+
+
+def register(flow, sources, actor, csrf, filters, records=None, catalog=None, membership_settings=False, context=None):
     rows = []
     query = filters.get("q", "").casefold().strip()
     state = filters.get("state", "")
@@ -94,7 +115,7 @@ def register(flow, sources, actor, csrf, filters, records=None, catalog=None, me
     deadline = filters.get("deadline", "")
     exact = {key: filters.get(key, "").strip() for key in ("entity", "product", "owner", "reference")}
     source_by_id = {source["id"]: source for source in sources}
-    for record in flow.records() if records is None else records:
+    for record in flow.records(context=context) if records is None else records:
         data = record["data"]
         source = source_by_id.get(data["source_id"])
         if issuer and (not source or source["publisher"] != issuer):
@@ -154,13 +175,13 @@ def register(flow, sources, actor, csrf, filters, records=None, catalog=None, me
                     f'<option value="{row["id"]}:{row["version"]}">'
                     f'{escape(row["data"].get("name") or row["data"]["entity"])} / '
                     f'{escape(row["data"]["product"])} · v{row["version"]}</option>'
-                    for row in catalog.list(kind)
+                    for row in catalog.list(kind, context=context)
                 )
                 selects.append(f'<label>Saved {kind}<select name="{kind}_pin">'
                                f'<option value="">Enter manually</option>{options}</select></label>')
             create_form = create_form.replace('<label>Entity', "".join(selects) + '<label>Entity', 1)
         create = f"<section><h2>New assessment</h2>{create_form}</section>"
-    metrics = "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in (flow.scorecard() if records is None else {"Visible assessments": len(records)}).items())
+    metrics = "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in (flow.scorecard(context=context) if records is None else {"Visible assessments": len(records)}).items())
     settings = ('<p><a href="/catalog">Profiles and baselines</a> · <a href="/pilot">Pilot scorecard</a>'
                 + (' · <a href="/settings/memberships">Workspace Settings</a>' if membership_settings else '')
                 + '</p>'
@@ -354,13 +375,13 @@ def jira_controls(identifier, revision, csrf, attempts):
     return body + "</section>"
 
 
-def settings(catalog, role, csrf, error=""):
+def settings(catalog, role, csrf, error="", context=None):
     result = ['<p><a href="/assessments">Assessments</a></p>']
     if error:
         result.append(f'<p role="alert" class="error">{escape(error)}</p>')
     for kind in ("profile", "baseline"):
         result.append(f"<section><h2>Saved {kind}s</h2><ul>")
-        for row in catalog.list(kind):
+        for row in catalog.list(kind, context=context):
             name = row["data"].get("name") or row["data"]["entity"]
             result.append(f'<li>{escape(name)} · ID {row["id"]} · Version {row["version"]}</li>')
         result.append("</ul>")
@@ -381,11 +402,11 @@ def settings(catalog, role, csrf, error=""):
     return "".join(result)
 
 
-def pilot_page(pilot, role, csrf, error="", activity=None):
+def pilot_page(pilot, role, csrf, error="", activity=None, context=None):
     from .pilot import MEASURES
 
     options = "|".join(MEASURES)
-    report = pilot.scorecard()
+    report = pilot.scorecard(context=context)
     if activity is not None:
         report["workspace_activity"] = activity
     scorecard = escape(json.dumps(report, ensure_ascii=False, indent=2))

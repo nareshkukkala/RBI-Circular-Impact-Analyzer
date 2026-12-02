@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .artifacts import ArtifactScope, LocalArtifactStore, record_artifact
+from .authorization import require_context
 from .migrations import apply_migrations, schema_ready
 
 HOSTS = {
@@ -259,7 +260,7 @@ def parse_publication(raw, media):
 
 
 class Store:
-    def __init__(self, path, artifact_store=None):
+    def __init__(self, path, artifact_store=None, workspace_key=None):
         self.path = path
         self.dialect = "sqlite"
         self.artifact_store = artifact_store or LocalArtifactStore(Path(path).with_name("artifacts"))
@@ -269,19 +270,45 @@ class Store:
             database_path.chmod(0o600)
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (sha256(str(database_path).encode()).hexdigest()[:32],))
-            self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
-            db.execute("UPDATE assessment_revision SET workspace_key = ? WHERE workspace_key IS NULL", (self.workspace_key,))
+            default_workspace, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+            self._explicit_workspace = workspace_key is not None
+            self.workspace_key = workspace_key or default_workspace
+            if not isinstance(self.workspace_key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", self.workspace_key):
+                raise ValueError("Workspace key is invalid.")
+            for table in ("source", "catalog_revision", "pilot_observation", "assessment_revision"):
+                db.execute(f"UPDATE {table} SET workspace_key = ? WHERE workspace_key IS NULL", (default_workspace,))
         self._backfill_artifacts()
+
+    def _refresh_workspace(self):
+        if not getattr(self, "_explicit_workspace", False):
+            with closing(self.connect()) as db:
+                row = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+            if row:
+                self.workspace_key = row["key"]
+
+    def scoped(self, workspace_key):
+        """Return a lightweight view over this database for one logical workspace."""
+        if not isinstance(workspace_key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", workspace_key):
+            raise ValueError("Workspace key is invalid.")
+        view = object.__new__(type(self))
+        view.path = self.path
+        view.dialect = self.dialect
+        view.artifact_store = self.artifact_store
+        view.workspace_key = workspace_key
+        view._explicit_workspace = True
+        if hasattr(self, "_connector"):
+            view._connector = self._connector
+        return view
 
     def _backfill_artifacts(self):
         """Protect pre-object-store source rows before serving the workspace."""
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            rows = db.execute("SELECT * FROM source ORDER BY id").fetchall()
+            rows = db.execute("SELECT * FROM source WHERE workspace_key = ? ORDER BY id", (self.workspace_key,)).fetchall()
             for source in rows:
                 original = db.execute(
-                    "SELECT 1 FROM artifact WHERE source_id = ? AND artifact_type = 'source-original' LIMIT 1",
-                    (source["id"],),
+                    "SELECT 1 FROM artifact WHERE workspace_key = ? AND source_id = ? AND artifact_type = 'source-original' LIMIT 1",
+                    (self.workspace_key, source["id"]),
                 ).fetchone()
                 if not original:
                     record_artifact(
@@ -295,8 +322,8 @@ class Store:
                     )
                 if source["body_text"]:
                     parsed = db.execute(
-                        "SELECT 1 FROM artifact WHERE source_id = ? AND artifact_type = 'source-parsed' LIMIT 1",
-                        (source["id"],),
+                    "SELECT 1 FROM artifact WHERE workspace_key = ? AND source_id = ? AND artifact_type = 'source-parsed' LIMIT 1",
+                        (self.workspace_key, source["id"]),
                     ).fetchone()
                     if not parsed:
                         record_artifact(
@@ -309,32 +336,39 @@ class Store:
                             source["imported_at"],
                         )
 
-    def link_supplied_url(self, source_id, url):
+    def link_supplied_url(self, source_id, url, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         publisher(url)
         with closing(self.connect()) as db, db:
             db.execute("""
                 INSERT OR IGNORE INTO supplied_source_link (source_id, url)
-                SELECT id, ? FROM source WHERE id = ? AND publisher = 'Customer supplied'
-            """, (url, source_id))
+                SELECT id, ? FROM source
+                WHERE id = ? AND workspace_key = ? AND publisher = 'Customer supplied'
+            """, (url, source_id, self.workspace_key))
 
-    def saved_sources_for_url(self, url):
+    def saved_sources_for_url(self, url, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         with closing(self.connect()) as db:
             return db.execute("""
                 SELECT s.id, s.version, s.imported_at, s.publisher
                 FROM source AS s
-                WHERE s.source_url = ? OR s.final_url = ?
+                WHERE s.workspace_key = ? AND (s.source_url = ? OR s.final_url = ?
                     OR EXISTS (
                         SELECT 1 FROM supplied_source_link AS l
                         WHERE l.source_id = s.id AND l.url = ?
-                    )
+                    ))
                 ORDER BY s.id DESC
-            """, (url, url, url)).fetchall()
+            """, (self.workspace_key, url, url, url)).fetchall()
 
-    def supplied_urls(self, source_id):
+    def supplied_urls(self, source_id, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         with closing(self.connect()) as db:
             return [row["url"] for row in db.execute(
-                "SELECT url FROM supplied_source_link WHERE source_id = ? ORDER BY url",
-                (source_id,),
+                "SELECT l.url FROM supplied_source_link AS l JOIN source AS s ON s.id = l.source_id WHERE s.workspace_key = ? AND l.source_id = ? ORDER BY l.url",
+                (self.workspace_key, source_id),
             )]
 
     def connect(self):
@@ -345,26 +379,28 @@ class Store:
     def schema_ready(self):
         return Path(self.path).is_file() and schema_ready(self.connect, self.dialect)
 
-    def save(self, source_url, final_url, issuer, media, raw):
+    def save(self, source_url, final_url, issuer, media, raw, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         document = parse_publication(raw, media)
         digest = sha256(raw).hexdigest()
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT id FROM source WHERE digest = ?", (digest,)).fetchone()
+            existing = db.execute("SELECT id FROM source WHERE workspace_key = ? AND digest = ?", (self.workspace_key, digest)).fetchone()
             if existing:
                 return existing["id"], False
             version, = db.execute(
-                "SELECT COALESCE(MAX(version), 0) + 1 FROM source WHERE final_url = ?",
-                (final_url,),
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM source WHERE workspace_key = ? AND final_url = ?",
+                (self.workspace_key, final_url),
             ).fetchone()
             insert_sql = """
-                INSERT INTO source (publisher, source_url, final_url, version, content_type,
+                INSERT INTO source (workspace_key, publisher, source_url, final_url, version, content_type,
                                     digest, raw, title, reference, publication_date, body_text, parse_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
             if self.dialect == "postgres":
                 insert_sql += " RETURNING id"
-            cursor = db.execute(insert_sql, (issuer, source_url, final_url, version, media, digest, raw, document.title,
+            cursor = db.execute(insert_sql, (self.workspace_key, issuer, source_url, final_url, version, media, digest, raw, document.title,
                                               document.reference, document.publication_date, document.text, document.status))
             identifier = cursor.fetchone()[0] if self.dialect == "postgres" else cursor.lastrowid
             record_artifact(
@@ -377,10 +413,12 @@ class Store:
             )
             return identifier, True
 
-    def extract_pdf(self, source_id):
+    def extract_pdf(self, source_id, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         from .pdf import first_page_metadata, format_pdf_pages, read_pdf
 
-        source = self.get(source_id)
+        source = self.get(source_id, context=context)
         if not source or source["content_type"] != "application/pdf":
             return False
         if source["body_text"]:
@@ -390,8 +428,8 @@ class Store:
         except ValueError as exc:
             with closing(self.connect()) as db, db:
                 db.execute(
-                    "UPDATE source SET parse_status=? WHERE id=? AND body_text=''",
-                    ("PDF extraction failed · retry available", source_id),
+                    "UPDATE source SET parse_status=? WHERE id=? AND workspace_key=? AND body_text=''",
+                    ("PDF extraction failed · retry available", source_id, self.workspace_key),
                 )
             raise IntakeError(str(exc)) from exc
         pages = result["pages"]
@@ -402,8 +440,8 @@ class Store:
                 UPDATE source SET body_text = ?, parse_status = ?,
                     title = COALESCE(title, ?), reference = COALESCE(reference, ?),
                     publication_date = COALESCE(publication_date, ?)
-                WHERE id = ? AND body_text = ''
-            """, (body, status, title, reference, date, source_id))
+                WHERE id = ? AND workspace_key = ? AND body_text = ''
+            """, (body, status, title, reference, date, source_id, self.workspace_key))
             record_artifact(
                 db,
                 self.artifact_store,
@@ -414,13 +452,17 @@ class Store:
             )
         return True
 
-    def get(self, source_id):
+    def get(self, source_id, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         with closing(self.connect()) as db:
-            return db.execute("SELECT * FROM source WHERE id = ?", (source_id,)).fetchone()
+            return db.execute("SELECT * FROM source WHERE id = ? AND workspace_key = ?", (source_id, self.workspace_key)).fetchone()
 
-    def list(self):
+    def list(self, context=None):
+        self._refresh_workspace()
+        require_context(context, self)
         with closing(self.connect()) as db:
             return db.execute("""
                 SELECT id, publisher, title, reference, publication_date, version, parse_status
-                FROM source ORDER BY id DESC
-            """).fetchall()
+                FROM source WHERE workspace_key = ? ORDER BY id DESC
+            """, (self.workspace_key,)).fetchall()

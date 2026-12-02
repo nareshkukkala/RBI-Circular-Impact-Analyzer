@@ -100,14 +100,20 @@ class MembershipStore:
 
     def _known_entities(self, db):
         names = set()
-        for row in db.execute("SELECT payload FROM catalog_revision WHERE kind = 'profile'").fetchall():
+        for row in db.execute(
+                "SELECT payload FROM catalog_revision WHERE kind = 'profile' AND "
+                "(workspace_key = ? OR (workspace_key IS NULL AND ? = (SELECT key FROM workspace_identity WHERE singleton = 1)))",
+                (self.workspace_key, self.workspace_key)).fetchall():
             try:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError, UnicodeError):
                 continue
             if isinstance(payload, dict) and isinstance(payload.get("entity"), str):
                 names.add(payload["entity"])
-        for row in db.execute("SELECT payload FROM assessment_revision").fetchall():
+        for row in db.execute(
+                "SELECT payload FROM assessment_revision WHERE "
+                "(workspace_key = ? OR (workspace_key IS NULL AND ? = (SELECT key FROM workspace_identity WHERE singleton = 1)))",
+                (self.workspace_key, self.workspace_key)).fetchall():
             try:
                 payload = json.loads(row["payload"])
             except (TypeError, ValueError, UnicodeError):

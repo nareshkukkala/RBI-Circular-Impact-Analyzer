@@ -12,12 +12,12 @@ REQUIRED_TABLES = frozenset({
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
-    "source": {"id", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"},
+    "source": {"id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"},
     "supplied_source_link": {"source_id", "url"},
     "workspace_identity": {"singleton", "key"},
     "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created", "workspace_key"},
-    "catalog_revision": {"kind", "id", "version", "payload", "original", "actor", "created"},
-    "pilot_observation": {"id", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "actor", "recorded_at"},
+    "catalog_revision": {"kind", "id", "version", "workspace_key", "payload", "original", "actor", "created"},
+    "pilot_observation": {"id", "workspace_key", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "actor", "recorded_at"},
     "artifact": {"id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at"},
     "retention_run": {"id", "workspace_key", "policy", "started_at", "completed_at", "status", "evaluated", "purged", "protected", "deferred", "retained"},
     "retention_event": {"id", "run_id", "workspace_key", "artifact_id", "action", "reason", "storage_key", "digest", "object_version", "created_at"},
@@ -26,9 +26,10 @@ REQUIRED_COLUMNS = {
     "membership_audit": {"id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"},
 }
 REQUIRED_INDEXES = {
-    "source": {"source_final_url_idx"},
+    "source": {"source_final_url_idx", "source_workspace_idx"},
     "assessment_revision": {"assessment_created_idx"},
-    "catalog_revision": {"catalog_kind_id_idx"},
+    "catalog_revision": {"catalog_kind_id_idx", "catalog_workspace_idx"},
+    "pilot_observation": {"pilot_workspace_idx"},
     "artifact": {"artifact_scope_idx", "artifact_pin_idx"},
     "retention_run": {"retention_run_workspace_idx"},
     "retention_event": {"retention_event_artifact_idx"},
@@ -332,6 +333,68 @@ def _rollback(connection):
         rollback()
 
 
+def _ensure_workspace_ownership(connection, dialect):
+    """Add ownership to pre-Story-3.3 databases and backfill safely."""
+    for table in ("source", "catalog_revision", "pilot_observation"):
+        if not _has_column(connection, dialect, table, "workspace_key"):
+            _execute(connection, f"ALTER TABLE {table} ADD COLUMN workspace_key TEXT")
+    if dialect == "sqlite":
+        unique_digest = False
+        for index in _execute(connection, "PRAGMA index_list(\"source\")").fetchall():
+            if not index[2]:
+                continue
+            columns = [row[2] for row in _execute(connection, f'PRAGMA index_info("{index[1]}")').fetchall()]
+            if columns == ["digest"]:
+                unique_digest = True
+                break
+        if unique_digest:
+            # Digest equality is not ownership. Rebuild the legacy table so
+            # two workspaces may independently retain identical evidence.
+            _execute(connection, "PRAGMA foreign_keys = OFF")
+            _execute(connection, """CREATE TABLE source_workspace_owned (
+                id INTEGER PRIMARY KEY, workspace_key TEXT,
+                publisher TEXT NOT NULL, source_url TEXT NOT NULL, final_url TEXT NOT NULL,
+                version INTEGER NOT NULL, content_type TEXT NOT NULL, digest TEXT NOT NULL,
+                raw BLOB NOT NULL, title TEXT, reference TEXT, publication_date TEXT,
+                body_text TEXT NOT NULL, parse_status TEXT NOT NULL,
+                imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (workspace_key, final_url, version)
+            )""")
+            _execute(connection, """INSERT INTO source_workspace_owned
+                (id, workspace_key, publisher, source_url, final_url, version, content_type, digest, raw,
+                 title, reference, publication_date, body_text, parse_status, imported_at)
+                SELECT id, workspace_key, publisher, source_url, final_url, version, content_type, digest, raw,
+                       title, reference, publication_date, body_text, parse_status, imported_at
+                FROM source""")
+            _execute(connection, "DROP TABLE source")
+            _execute(connection, "ALTER TABLE source_workspace_owned RENAME TO source")
+            _execute(connection, "PRAGMA foreign_keys = ON")
+            _execute(connection, "CREATE INDEX IF NOT EXISTS source_final_url_idx ON source(final_url)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS source_workspace_idx ON source(workspace_key, final_url, version)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS catalog_workspace_idx ON catalog_revision(workspace_key, kind, id)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS pilot_workspace_idx ON pilot_observation(workspace_key, recorded_at)")
+    else:
+        # PostgreSQL's inline UNIQUE constraints from the pre-ownership
+        # schema are global. Replace them with workspace-scoped equivalents
+        # before serving a shared database.
+        for constraint in (
+                "source_digest_key",
+                "source_final_url_version_key",
+                "pilot_observation_benchmark_segment_issuer_quality_track_metric_blocker_key"):
+            _execute(connection, f"ALTER TABLE {'pilot_observation' if constraint.startswith('pilot_') else 'source'} DROP CONSTRAINT IF EXISTS {constraint}")
+        _execute(connection, "CREATE UNIQUE INDEX IF NOT EXISTS source_workspace_digest_idx ON source(workspace_key, digest)")
+        _execute(connection, "CREATE UNIQUE INDEX IF NOT EXISTS source_workspace_final_url_idx ON source(workspace_key, final_url, version)")
+        _execute(connection, "CREATE UNIQUE INDEX IF NOT EXISTS pilot_workspace_unique_idx ON pilot_observation(workspace_key, benchmark, segment, issuer, quality, track, metric, blocker)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS source_workspace_idx ON source(workspace_key, final_url, version)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS catalog_workspace_idx ON catalog_revision(workspace_key, kind, id)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS pilot_workspace_idx ON pilot_observation(workspace_key, recorded_at)")
+    identity = _execute(connection, "SELECT key FROM workspace_identity WHERE singleton = 1").fetchone()
+    if identity:
+        workspace_key = identity[0]
+        for table in ("source", "catalog_revision", "pilot_observation"):
+            _execute(connection, f"UPDATE {table} SET workspace_key = ? WHERE workspace_key IS NULL", (workspace_key,))
+
+
 def _commit(connection):
     commit = getattr(connection, "commit", None)
     if commit:
@@ -371,6 +434,7 @@ def apply_migrations(connect, dialect="sqlite"):
                     continue
                 _execute(connection, statement)
             _execute(connection, "INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (version, name))
+        _ensure_workspace_ownership(connection, dialect)
         version_now, missing = _schema_status(connection, dialect)
         if version_now != CURRENT_SCHEMA_VERSION or missing:
             raise MigrationError("database schema is incomplete")

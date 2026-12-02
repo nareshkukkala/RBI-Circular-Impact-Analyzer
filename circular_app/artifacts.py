@@ -116,7 +116,10 @@ class LocalArtifactStore:
             raise ArtifactDenied("artifact key is invalid")
         return candidate
 
-    def put(self, key, content, media_type, metadata):
+    def put(self, key, content, media_type, metadata, context=None):
+        if context is not None:
+            _require_artifact_context(context, _scope_from_key(key))
+        _parse_artifact_key(key)
         path = self._path(key)
         if not isinstance(content, bytes) or not media_type:
             raise ArtifactError("artifact content is invalid")
@@ -150,21 +153,22 @@ class LocalArtifactStore:
         path.chmod(stat.S_IRUSR | stat.S_IWUSR)
         return digest
 
-    def get(self, key, scope, object_version=None):
+    def get(self, key, scope, object_version=None, context=None):
         _validate_scope(scope)
-        expected_prefix = _scope_prefix(scope)
-        if not key.startswith(expected_prefix):
-            raise ArtifactDenied("artifact scope does not match")
+        if context is not None:
+            _require_artifact_context(context, scope)
+        _validate_key_for_scope(key, scope)
         path = self._path(key)
         try:
             return path.read_bytes()
         except (OSError, ValueError) as exc:
             raise ArtifactError("artifact is unavailable") from exc
 
-    def delete(self, key, scope, object_version=None):
+    def delete(self, key, scope, object_version=None, context=None):
         _validate_scope(scope)
-        if not key.startswith(_scope_prefix(scope)):
-            raise ArtifactDenied("artifact scope does not match")
+        if context is not None:
+            _require_artifact_context(context, scope)
+        _validate_key_for_scope(key, scope)
         path = self._path(key)
         try:
             path.unlink(missing_ok=True)
@@ -191,7 +195,10 @@ class S3ArtifactStore:
                 raise ArtifactError("object storage driver is unavailable") from exc
         self.client = client
 
-    def put(self, key, content, media_type, metadata):
+    def put(self, key, content, media_type, metadata, context=None):
+        if context is not None:
+            _require_artifact_context(context, _scope_from_key(key))
+        _parse_artifact_key(key)
         digest = hashlib.sha256(content).hexdigest()
         try:
             existing = self.client.head_object(Bucket=self.bucket, Key=key)
@@ -231,11 +238,11 @@ class S3ArtifactStore:
                 raise
             raise ArtifactError("artifact storage is unavailable") from exc
 
-    def get(self, key, scope, object_version=None):
+    def get(self, key, scope, object_version=None, context=None):
         _validate_scope(scope)
-        expected_prefix = _scope_prefix(scope)
-        if not key.startswith(expected_prefix):
-            raise ArtifactDenied("artifact scope does not match")
+        if context is not None:
+            _require_artifact_context(context, scope)
+        _validate_key_for_scope(key, scope)
         try:
             request = {"Bucket": self.bucket, "Key": key}
             if object_version:
@@ -250,10 +257,11 @@ class S3ArtifactStore:
         except Exception as exc:
             raise ArtifactError("artifact is unavailable") from exc
 
-    def delete(self, key, scope, object_version=None):
+    def delete(self, key, scope, object_version=None, context=None):
         _validate_scope(scope)
-        if not key.startswith(_scope_prefix(scope)):
-            raise ArtifactDenied("artifact scope does not match")
+        if context is not None:
+            _require_artifact_context(context, scope)
+        _validate_key_for_scope(key, scope)
         if not object_version:
             raise ArtifactError("versioned artifact deletion requires an object version")
         request = {"Bucket": self.bucket, "Key": key}
@@ -269,20 +277,79 @@ class S3ArtifactStore:
             raise ArtifactError("artifact deletion is unavailable") from exc
 
 
-def read_artifact(object_store, record, scope):
+def _scope_from_key(key):
+    return _parse_artifact_key(key)[0]
+
+
+def _parse_artifact_key(key):
+    """Parse and validate the complete canonical key, including its digest."""
+    if not isinstance(key, str) or key != "/".join(key.split("/")):
+        raise ArtifactDenied("artifact key is invalid")
+    parts = key.split("/")
+    if len(parts) < 5 or parts[:1] != ["workspaces"]:
+        raise ArtifactDenied("artifact key is invalid")
+    workspace_key, artifact_type = parts[1:3]
+    values = {"source": None, "assessment": None, "revision": None, "entity": None}
+    index = 3
+    last = None
+    while index < len(parts) - 2:
+        name, value = parts[index:index + 2]
+        if name not in values or values[name] is not None or (last is not None and list(values).index(name) <= last):
+            raise ArtifactDenied("artifact key is invalid")
+        if name == "entity":
+            if not _IDENTIFIER.fullmatch(value):
+                raise ArtifactDenied("artifact key is invalid")
+            values[name] = value
+        elif not re.fullmatch(r"[1-9][0-9]*", value):
+            raise ArtifactDenied("artifact key is invalid")
+        else:
+            values[name] = int(value)
+        last = list(values).index(name)
+        index += 2
+    if parts[index:index + 2][:1] != ["sha256"] or index + 2 != len(parts) or not re.fullmatch(r"[0-9a-f]{64}", parts[index + 1]):
+        raise ArtifactDenied("artifact key is invalid")
+    scope = ArtifactScope(workspace_key, artifact_type, source_id=values["source"],
+                          assessment=values["assessment"], revision=values["revision"],
+                          entity=values["entity"])
+    _validate_scope(scope)
+    digest = parts[index + 1]
+    if artifact_key(scope, digest) != key:
+        raise ArtifactDenied("artifact key is invalid")
+    return scope, digest
+
+
+def _validate_key_for_scope(key, scope):
+    parsed_scope, _ = _parse_artifact_key(key)
+    if parsed_scope != scope:
+        raise ArtifactDenied("artifact scope does not match")
+
+
+def _require_artifact_context(context, scope):
+    if (context.workspace_key != scope.workspace_key
+            or context.entity is not None and context.entity != scope.entity
+            or context.revision is not None and context.revision != scope.revision
+            or not context.permits(scope.entity)):
+        raise ArtifactDenied("artifact scope does not match")
+
+
+def read_artifact(object_store, record, scope, context=None):
     """Read only the exact workspace/entity/revision-pinned artifact."""
     _validate_scope(scope)
+    if context is not None:
+        _require_artifact_context(context, scope)
     if not isinstance(record, ArtifactRecord) or record.scope != scope:
         raise ArtifactDenied("artifact scope does not match")
-    content = object_store.get(record.storage_key, scope, record.object_version)
+    content = object_store.get(record.storage_key, scope, record.object_version, context=context)
     if len(content) != record.size or hashlib.sha256(content).hexdigest() != record.digest:
         raise ArtifactError("artifact integrity check failed")
     return content
 
 
-def record_artifact(db, object_store, scope, content, media_type, provenance, created_at=None):
+def record_artifact(db, object_store, scope, content, media_type, provenance, created_at=None, context=None):
     """Persist immutable bytes first, then its scope-bound relational metadata."""
     _validate_scope(scope)
+    if context is not None:
+        _require_artifact_context(context, scope)
     if object_store is None or not isinstance(provenance, dict) or not isinstance(content, bytes) or not media_type:
         raise ArtifactError("artifact metadata is invalid")
     digest = hashlib.sha256(content).hexdigest()
@@ -290,7 +357,7 @@ def record_artifact(db, object_store, scope, content, media_type, provenance, cr
     object_version = object_store.put(key, content, media_type, {
         "workspace-key": scope.workspace_key,
         "artifact-type": scope.artifact_type,
-    })
+    }, context=context)
     columns = "workspace_key, artifact_type, storage_key, object_version, digest, size, media_type, provenance, source_id, assessment, revision, entity"
     values = (scope.workspace_key, scope.artifact_type, key, object_version, digest, len(content), media_type,
               json.dumps(provenance, ensure_ascii=False, sort_keys=True), scope.source_id, scope.assessment, scope.revision, scope.entity)

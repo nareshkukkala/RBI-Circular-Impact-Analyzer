@@ -177,13 +177,44 @@ class MembershipTests(unittest.TestCase):
         response, _ = self.request(app, "/", token(claims(sub="unassigned", username="unassigned", exp=1600)))
         self.assertEqual(response["status"], 401)
 
-    def request(self, app, path, bearer, method="GET", fields=None):
+    def test_http_workspace_selection_is_required_for_multi_workspace_identity(self):
+        identity = IdentityTests()
+        identity.setUp()
+        self.addCleanup(identity.tearDown)
+        store = Store(Path(self.temp.name) / "selected.sqlite3")
+        other = store.scoped("workspace-b")
+        source_a, _ = store.save("https://rbi.org.in/a", "https://rbi.org.in/a", "RBI", "text/html", b"<main>Workspace A evidence</main>")
+        source_b, _ = other.save("https://rbi.org.in/b", "https://rbi.org.in/b", "RBI", "text/html", b"<main>Workspace B evidence</main>")
+        Workflow(store).create(source_a, {"entity": "Entity A", "product": "Product A", "owner": "owner", "classification": "material", "baseline": "baseline"}, "analyst")
+        Workflow(other).create(source_b, {"entity": "Entity B", "product": "Product B", "owner": "owner", "classification": "material", "baseline": "baseline"}, "analyst")
+        verified = identity.verifier(now=1000).verify("Bearer " + token(claims(sub="multi", username="multi", exp=1600)))
+        MembershipStore(store).add(verified.identity_reference, verified.issuer, "analyst", None, "oidc:admin", "A", "a")
+        MembershipStore(other).add(verified.identity_reference, verified.issuer, "analyst", None, "oidc:admin", "B", "b")
+        app = application(store, None, named_accounts=[], auth_mode="oidc", identity_verifier=identity.verifier(now=1000))
+        bearer = token(claims(sub="multi", username="multi", exp=1600))
+        response, body = self.request(app, "/assessments", bearer)
+        self.assertEqual(response["status"], 200)
+        self.assertIn(b"Select workspace", body)
+        self.assertIn(b"workspace-b", body)
+        csrf = body.split(b'name="token" value="', 1)[1].split(b'"', 1)[0].decode()
+        response, _ = self.request(app, "/workspace/select", bearer, method="POST",
+                                   fields={"token": csrf, "workspace_key": "workspace-b"})
+        self.assertEqual(response["status"], 303)
+        cookie = response["headers"]["Set-Cookie"].split(";", 1)[0]
+        response, body = self.request(app, "/assessments", bearer, cookie=cookie)
+        self.assertEqual(response["status"], 200)
+        self.assertIn(b"Product B", body)
+        self.assertNotIn(b"Product A", body)
+
+    def request(self, app, path, bearer, method="GET", fields=None, workspace=None, cookie=None):
         payload = urlencode(fields or {}).encode()
         env = {}
         setup_testing_defaults(env)
         env.update(
             PATH_INFO=path, REQUEST_METHOD=method, CONTENT_LENGTH=str(len(payload)),
             CONTENT_TYPE="application/x-www-form-urlencoded", HTTP_AUTHORIZATION="Bearer " + bearer,
+            **({"HTTP_X_WORKSPACE_KEY": workspace} if workspace else {}),
+            **({"HTTP_COOKIE": cookie} if cookie else {}),
             **{"wsgi.input": BytesIO(payload)},
         )
         response = {}

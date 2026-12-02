@@ -65,3 +65,6 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-1-authenticate-users-through-hosted-identity.md`
   summary: Remove unused staging application/database secret materialization after the managed credential-rotation boundary is implemented.
   evidence: Current staging preserves existing secret references for the deployment foundation; credential minimization and rotation belong to Epic 3 Story 3.4.
+- source_spec: `_bmad-output/implementation-artifacts/spec-3-3-enforce-isolation-across-application-and-background-access.md`
+  summary: Bind background authorization-envelope issuance to an authenticated durable job submitter and worker boundary.
+  evidence: Story 3.3 adds a non-durable envelope that revalidates current membership and explicitly defers durable queue/worker execution to Epic 4; the future queue must prevent callers from substituting an identity or operation in an unsigned envelope.

@@ -8,6 +8,7 @@ from secrets import token_hex
 
 from .sources import IntakeError
 from .evidence import annexure_references
+from .authorization import require_context
 
 
 def source_blockers(source):
@@ -50,14 +51,19 @@ class Workflow:
         self.store = store
         with closing(store.connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (token_hex(16),))
-            self.workspace_key, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+            self.workspace_key = store.workspace_key
+
+    def _guard(self, context=None, entity=None, revision=None, roles=None):
+        return require_context(context, self.store, entity=entity, revision=revision, roles=roles)
 
 
-    def create(self, source_id, fields, actor):
-        source = self.store.get(source_id)
+    def create(self, source_id, fields, actor, context=None):
+        current = self._guard(context, entity=fields.get("entity"), roles={actor})
+        source = self.store.get(source_id, context=current)
         if not source:
             raise IntakeError("Choose a saved circular.")
         required(fields, "entity", "product", "owner", "classification", "baseline")
+        current = self._guard(current, entity=fields["entity"], roles={actor})
         payload = {
             "source_id": source_id, "source_version": source["version"], "source_digest": source["digest"],
             "source_text": source["body_text"], "entity": fields["entity"], "product": fields["product"],
@@ -73,6 +79,8 @@ class Workflow:
         }
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            # Assessment IDs remain stable aggregate IDs across the shared
+            # database; workspace_key is the authorization boundary.
             identifier, = db.execute("SELECT COALESCE(MAX(assessment),0)+1 FROM assessment_revision").fetchone()
             self.insert(db, identifier, 1, payload, actor, "Created", self.workspace_key)
         return identifier
@@ -84,75 +92,90 @@ class Workflow:
             (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key),
         )
 
-    def records(self):
+    def records(self, context=None):
+        current = self._guard(context)
         with closing(self.store.connect()) as db:
             rows = db.execute("""
                 SELECT latest.* FROM assessment_revision AS latest
-                WHERE revision = (SELECT MAX(revision) FROM assessment_revision WHERE assessment = latest.assessment)
+                WHERE latest.workspace_key = ?
+                  AND revision = (SELECT MAX(revision) FROM assessment_revision WHERE workspace_key = latest.workspace_key AND assessment = latest.assessment)
                 ORDER BY assessment DESC
-            """).fetchall()
-        return [decode(row) for row in rows]
+            """, (self.workspace_key,)).fetchall()
+        result = [decode(row) for row in rows]
+        return [row for row in result if current.permits(row["data"].get("entity"))]
 
-    def activity_metrics(self):
+    def activity_metrics(self, context=None):
+        self._guard(context)
         with closing(self.store.connect()) as db:
             completed = db.execute("""
                 SELECT COUNT(DISTINCT r.assessment)
                 FROM assessment_revision AS r
-                WHERE r.event='compliance' AND json_extract(r.payload, '$.compliance') IS NOT NULL
-            """).fetchone()[0]
+                WHERE r.workspace_key = ? AND r.event='compliance' AND json_extract(r.payload, '$.compliance') IS NOT NULL
+            """, (self.workspace_key,)).fetchone()[0]
             activation = db.execute("""
                 SELECT r.created, s.final_url
                 FROM assessment_revision r
                 JOIN source s ON s.id=json_extract(r.payload, '$.source_id')
-                WHERE r.event='export_csv'
+                WHERE r.workspace_key = ? AND r.event='export_csv'
                 ORDER BY r.created, r.assessment, r.revision LIMIT 1
-            """).fetchone()
+            """, (self.workspace_key,)).fetchone()
             repeat_completed = bool(activation and db.execute("""
                 SELECT 1 FROM assessment_revision r
                 JOIN source s ON s.id=json_extract(r.payload, '$.source_id')
-                WHERE r.event='compliance' AND json_extract(r.payload, '$.compliance') IS NOT NULL
+                WHERE r.workspace_key = ? AND r.event='compliance' AND json_extract(r.payload, '$.compliance') IS NOT NULL
                   AND r.created > ? AND s.final_url != ? LIMIT 1
-            """, (activation["created"], activation["final_url"])).fetchone())
+            """, (self.workspace_key, activation["created"], activation["final_url"])).fetchone())
             latencies = [round(row[0], 2) for row in db.execute("""
                 SELECT (julianday(MIN(r.created)) - julianday(c.created)) * 86400
                 FROM assessment_revision r
-                JOIN assessment_revision c ON c.assessment=r.assessment AND c.revision=1
-                WHERE r.event IN ('generate', 'generate_model')
+                JOIN assessment_revision c ON c.workspace_key=r.workspace_key AND c.assessment=r.assessment AND c.revision=1
+                WHERE r.workspace_key = ? AND r.event IN ('generate', 'generate_model')
                   AND json_array_length(json_extract(r.payload, '$.obligations')) > 0
                 GROUP BY r.assessment
-            """)]
+            """, (self.workspace_key,))]
         return {"completed_assessments": completed, "workspace_activated": bool(activation),
                 "repeat_completed_on_distinct_source": repeat_completed,
                 "elapsed_to_first_draft_seconds": latencies}
 
-    def scorecard(self):
+    def scorecard(self, context=None):
+        self._guard(context)
         with closing(self.store.connect()) as db, db:
-            total, = db.execute("SELECT COUNT(DISTINCT assessment) FROM assessment_revision").fetchone()
+            total, = db.execute("SELECT COUNT(DISTINCT assessment) FROM assessment_revision WHERE workspace_key = ?", (self.workspace_key,)).fetchone()
             for_review, = db.execute(
-                "SELECT COUNT(DISTINCT assessment) FROM assessment_revision WHERE event='submit'"
+                "SELECT COUNT(DISTINCT assessment) FROM assessment_revision WHERE workspace_key = ? AND event='submit'", (self.workspace_key,)
             ).fetchone()
             reports, csvs = db.execute("""
                 SELECT COUNT(CASE WHEN event='export_report' THEN 1 END),
                        COUNT(CASE WHEN event='export_csv' THEN 1 END)
-                FROM assessment_revision
-            """).fetchone()
+                FROM assessment_revision WHERE workspace_key = ?
+            """, (self.workspace_key,)).fetchone()
         return {"Assessments": total, "Submitted for Compliance": for_review,
                 "Reports exported": reports, "CSV batches exported": csvs}
 
-    def history(self, identifier, visible_days=None):
+    def history(self, identifier, visible_days=None, context=None, revision=None):
+        current = self._guard(context, revision=revision)
+        pinned_revision = revision if revision is not None else current.revision
         with closing(self.store.connect()) as db:
-            return [decode(row) for row in db.execute("""
+            rows = db.execute("""
                 SELECT * FROM assessment_revision
-                WHERE assessment=? AND (? IS NULL OR created >= datetime('now', ?))
+                WHERE workspace_key = ? AND assessment=? AND (? IS NULL OR revision = ?)
+                  AND (? IS NULL OR created >= datetime('now', ?))
                 ORDER BY revision DESC
-            """, (identifier, visible_days, f"-{visible_days} days"))]
+            """, (self.workspace_key, identifier, pinned_revision, pinned_revision, visible_days, f"-{visible_days} days")).fetchall()
+        result = [decode(row) for row in rows]
+        visible = []
+        for row in result:
+            row_context = self._guard(current, revision=row["revision"])
+            if row_context.permits(row["data"].get("entity")):
+                visible.append(row)
+        return visible
 
-    def mutate(self, identifier, expected, actor, action, fields, identity=None):
+    def mutate(self, identifier, expected, actor, action, fields, identity=None, context=None):
         if action == "generate_model":
             from .model_provider import generate_proposals
             if actor != "analyst":
                 raise IntakeError("Only an Analyst can request model proposals.")
-            records = self.history(identifier)
+            records = self.history(identifier, context=context)
             if not records or records[0]["revision"] != expected:
                 raise IntakeError("This assessment changed. Reload the current revision.")
             text = records[0]["data"]["source_text"]
@@ -162,12 +185,13 @@ class Workflow:
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT * FROM assessment_revision WHERE assessment=? ORDER BY revision DESC LIMIT 1",
-                (identifier,),
+                "SELECT * FROM assessment_revision WHERE workspace_key=? AND assessment=? ORDER BY revision DESC LIMIT 1",
+                (self.workspace_key, identifier),
             ).fetchone()
             if not row or row["revision"] != expected:
                 raise IntakeError("This assessment changed. Reload the current revision.")
             data = json.loads(row["payload"])
+            self._guard(context, entity=data.get("entity"), revision=expected, roles={actor})
             if action == "revise":
                 fields = dict(fields)
                 for kind in ("profile", "baseline"):
@@ -177,7 +201,7 @@ class Workflow:
             if action == "repin":
                 if not re.fullmatch(r"[0-9]{1,18}", fields.get("source_id", "")):
                     raise IntakeError("Enter a saved source ID.")
-                source = db.execute("SELECT * FROM source WHERE id=?", (int(fields["source_id"]),)).fetchone()
+                source = db.execute("SELECT * FROM source WHERE workspace_key=? AND id=?", (self.workspace_key, int(fields["source_id"]))).fetchone()
                 if not source or not source["body_text"]:
                     raise IntakeError("Select a saved source with extracted text.")
                 fields = {**fields, "source": dict(source)}
@@ -185,8 +209,8 @@ class Workflow:
                 identifier_text = fields["linked_source"]
                 if not re.fullmatch(r"[0-9]{1,18}", identifier_text):
                     raise IntakeError("Enter a saved supporting source ID.")
-                supporting = db.execute("SELECT id, version, digest FROM source WHERE id=?",
-                                        (int(identifier_text),)).fetchone()
+                supporting = db.execute("SELECT id, version, digest FROM source WHERE workspace_key=? AND id=?",
+                                        (self.workspace_key, int(identifier_text))).fetchone()
                 if not supporting:
                     raise IntakeError("The supporting source was not found.")
                 fields = {**fields, "supporting_snapshot": dict(supporting)}
@@ -211,10 +235,10 @@ class Workflow:
         return data
 
 
-    def jira_batch(self, identifier, expected, actor, client, identity=None, origin=""):
+    def jira_batch(self, identifier, expected, actor, client, identity=None, origin="", context=None):
         if actor != "product":
             raise IntakeError("Only Product can create a Jira batch.")
-        history = self.history(identifier)
+        history = self.history(identifier, context=context)
         if not history or history[0]["revision"] != expected:
             raise IntakeError("This assessment changed. Reload the current revision.")
         data = history[0]["data"]
@@ -224,7 +248,7 @@ class Workflow:
         results = {}
         for story in active_stories(data):
             key = str(story["id"])
-            latest = self.history(identifier)[0]
+            latest = self.history(identifier, context=context)[0]
             current = latest["data"]
             if current["product_approval"] != approved or not current["compliance"]:
                 raise IntakeError("Approval changed during handoff. Earlier outcomes are saved.")
@@ -233,10 +257,10 @@ class Workflow:
                 results[key] = prior
                 continue
             results[key] = self.jira(identifier, latest["revision"], actor, "jira_create", key,
-                                     client, identity=identity, origin=origin)
+                                     client, identity=identity, origin=origin, context=context)
         return results
 
-    def jira(self, identifier, expected, actor, action, target, client, identity=None, origin=""):
+    def jira(self, identifier, expected, actor, action, target, client, identity=None, origin="", context=None):
         from .delivery import correlation_marker
 
         if actor != "product":
@@ -244,12 +268,13 @@ class Workflow:
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT * FROM assessment_revision WHERE assessment=? ORDER BY revision DESC LIMIT 1",
-                (identifier,),
+                "SELECT * FROM assessment_revision WHERE workspace_key=? AND assessment=? ORDER BY revision DESC LIMIT 1",
+                (self.workspace_key, identifier),
             ).fetchone()
             if not row or row["revision"] != expected:
                 raise IntakeError("This assessment changed. Reload the current revision.")
             data = json.loads(row["payload"])
+            self._guard(context, entity=data.get("entity"), revision=expected, roles={actor})
             story = item(data["stories"] if action == "jira_reconcile" else active_stories(data), target)
             key = str(story["id"])
             destination = [client.config.base_url, client.config.project]
@@ -289,8 +314,8 @@ class Workflow:
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             latest = db.execute(
-                "SELECT * FROM assessment_revision WHERE assessment=? ORDER BY revision DESC LIMIT 1",
-                (identifier,),
+                "SELECT * FROM assessment_revision WHERE workspace_key=? AND assessment=? ORDER BY revision DESC LIMIT 1",
+                (self.workspace_key, identifier),
             ).fetchone()
             current = json.loads(latest["payload"])
             if current["jira"][key]["status"] == "created":

@@ -90,6 +90,14 @@ For the hosted-identity probe, use a staging Cognito token signed by the configu
 
 Expected probe responses are status `200`; readiness must become `503` with `{"status":"unavailable"}` when the database/schema dependency is unavailable. Confirm HTTP redirects to HTTPS, Gunicorn is not publicly reachable, Jira remains disabled, and logs contain only safe IDs, stages, durations, and outcomes.
 
+Run the Story 3.3 isolation evidence before pilot sign-off:
+
+```sh
+python3 -m unittest tests.test_isolation
+```
+
+The evidence must cover two logical workspaces using the same database, identical source bytes, separate entity grants, catalog and pilot ownership, generic cross-workspace denials, active-workspace selection, forged artifact scopes, and membership revocation. For future background submissions, serialize only `BackgroundAuthorizationEnvelope.as_dict()`; at execution reauthorize it against current membership and the pinned entity/revision. Do not add queue persistence or worker execution to this release. Record only the test result, safe request/correlation ID, denial code, and recovery action; never record document text, raw artifact keys, token values, or job payloads.
+
 Run the environment-boundary checks before sign-off:
 
 - Staging tasks can read only the staging bucket, staging queue, staging database, and staging secrets.

@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from circular_app.artifacts import ArtifactScope, read_artifact, record_from_row
+from circular_app.authorization import resolve_context
 from circular_app.backup import BackupError, create_backup, restore_backup
 from circular_app.memberships import MembershipStore
 from circular_app.sources import Store
@@ -29,13 +30,15 @@ class BackupTests(unittest.TestCase):
                 "backup-user", "https://issuer.example", "analyst", None,
                 "oidc:operator", "Backup fixture membership", "backup-request",
             )
+            context = resolve_context(source, membership.identity_ref, "https://issuer.example", source.workspace_key, "bank-a")
             assessment = workflow.create(source_id, {
                 "entity": "bank-a", "product": "payments", "owner": "owner",
                 "classification": "material", "baseline": "baseline",
-            }, "analyst")
+            }, "analyst", context=context)
             membership = memberships.update(membership.id, "analyst", ["bank-a"], "oidc:operator", "Scope narrowed", "backup-update")
             membership = memberships.deactivate(membership.id, "oidc:operator", "Temporary pause", "backup-deactivate")
             membership = memberships.reactivate(membership.id, "oidc:operator", "Restored for drill", "backup-reactivate")
+            context = resolve_context(source, membership.identity_ref, "https://issuer.example", source.workspace_key, "bank-a")
             with source.connect() as db:
                 row = db.execute("SELECT * FROM artifact WHERE source_id = ?", (source_id,)).fetchone()
                 original = read_artifact(source.artifact_store, record_from_row(row), ArtifactScope(source.workspace_key, "source-original", source_id=source_id))
@@ -60,7 +63,7 @@ class BackupTests(unittest.TestCase):
                 drill = db.execute("SELECT status, integrity, rpo_seconds, rto_seconds, operator_action FROM recovery_drill").fetchone()
                 restored_membership = db.execute("SELECT identity_ref, role FROM workspace_membership WHERE id = ?", (membership.id,)).fetchone()
                 restored_history = db.execute("SELECT COUNT(*) FROM workspace_membership WHERE identity_ref = ?", (membership.identity_ref,)).fetchone()[0]
-            self.assertEqual(tuple(source_row), (source_id, 1, source.get(source_id)["digest"]))
+            self.assertEqual(tuple(source_row), (source_id, 1, source.get(source_id, context=context)["digest"]))
             self.assertEqual(drill["status"], "succeeded")
             self.assertEqual(drill["integrity"], 1)
             self.assertEqual(drill["operator_action"], "quarterly_restore_drill")
@@ -88,6 +91,20 @@ class BackupTests(unittest.TestCase):
             existing.write_bytes(b"do not overwrite")
             with self.assertRaises(BackupError):
                 restore_backup(bundle, existing, "incident_recovery", self.KEY)
+
+    def test_backup_selects_only_the_requested_workspace(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            shared = Store(root / "shared.sqlite3")
+            other = shared.scoped("workspace-b")
+            shared.save("https://rbi.org.in/a", "https://rbi.org.in/a", "RBI", "text/html", b"workspace a")
+            other.save("https://rbi.org.in/b", "https://rbi.org.in/b", "RBI", "text/html", b"workspace b")
+            bundle = root / "backup-b"
+            result = create_backup(shared.path, bundle, self.KEY, workspace_key="workspace-b")
+            self.assertEqual(result["workspace_key"], "workspace-b")
+            self.assertEqual(result["table_counts"]["source"], 1)
+            snapshot = json.loads((bundle / "workspace.json").read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["tables"]["source"][0]["workspace_key"], "workspace-b")
 
 
 if __name__ == "__main__":
