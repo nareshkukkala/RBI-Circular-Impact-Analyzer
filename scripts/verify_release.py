@@ -15,6 +15,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 TEMPLATE = ROOT / "deployment" / "staging" / "template.json"
 SHA256 = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
@@ -154,6 +155,11 @@ def verify_security_contract():
         content = _read(path, "RELEASE_SECURITY_FILE_MISSING").lower()
         if any(marker.lower() in content for marker in forbidden):
             raise ReleaseVerificationError("RELEASE_SECRET_CONTRACT_FAILED")
+    try:
+        from circular_app.leak_scan import LeakScanError, assert_no_leaks, release_surfaces
+        assert_no_leaks(release_surfaces(ROOT))
+    except LeakScanError as exc:
+        raise ReleaseVerificationError("RELEASE_LEAK_SCAN_FAILED") from exc
 
 
 def verify_staging_manifest():
@@ -182,6 +188,7 @@ def verify_ci_contract():
         "tests.test_postgres_integration",
         "RBI_TEST_POSTGRES_URL",
         "python -m unittest discover -s tests",
+        "python scripts/scan_leaks.py",
         "compileall",
         "scripts/verify_release.py",
         "deployment.staging.validate",
@@ -302,7 +309,7 @@ RETAINED_RESOURCES = frozenset({"StagingBucket", "StagingDatabase", "StagingKey"
 ROLLBACK_PARAMETER_KEYS = frozenset({
     "ArtifactImageUri", "StagingDeploymentApproval", "StagingEnvironmentMarker",
     "StagingAccountId", "ProductionAccountId", "StagingOrigin", "ProductionOrigin",
-    "StagingAppSecretArn", "StagingAccountsSecretArn", "StagingDatabaseSecretArn",
+    "StagingAccountsSecretArn", "StagingDatabaseSecretArn",
     "StagingOidcSecretArn", "CertificateArn", "StagingHostedZoneId", "VpcCidr",
     "PublicSubnetOneCidr", "PublicSubnetTwoCidr", "PrivateSubnetOneCidr",
     "PrivateSubnetTwoCidr", "AvailabilityZoneOne", "AvailabilityZoneTwo",

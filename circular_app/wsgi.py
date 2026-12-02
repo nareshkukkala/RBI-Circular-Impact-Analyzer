@@ -23,14 +23,16 @@ def create_app(env=None, store_factory=Store, application_factory=application):
         raise ConfigurationError("RBI_ACCOUNTS_FILE does not contain valid named accounts.") from exc
     try:
         store_path = config.database_url or config.database_path
-        artifact_store = (
-            S3ArtifactStore(config.artifact_bucket, config.artifact_kms_key_id)
-            if config.artifact_bucket else LocalArtifactStore(config.data_dir / "artifacts")
-        )
-        if store_factory is Store and config.database_url:
-            store = PostgresStore(store_path, artifact_store=artifact_store)
+        if store_factory is not Store:
+            store = store_factory(store_path)
         else:
-            store = store_factory(store_path, artifact_store=artifact_store) if store_factory is Store else store_factory(store_path)
+            artifact_store = (
+                S3ArtifactStore(config.artifact_bucket, config.artifact_kms_key_id)
+                if config.artifact_bucket else LocalArtifactStore(config.data_dir / "artifacts")
+            )
+            store = PostgresStore(store_path, artifact_store=artifact_store) if config.database_url else Store(
+                store_path, artifact_store=artifact_store
+            )
     except Exception as exc:
         raise ConfigurationError("RBI_DATA_DIR could not initialize the workspace database.") from exc
     verifier = HostedIdentityVerifier(config.identity_config) if config.identity_config else None

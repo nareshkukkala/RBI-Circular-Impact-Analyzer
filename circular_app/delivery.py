@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .sources import NoRedirect, PublisherHTTPSHandler
+from .secrets import ManagedSecretError, required_value, require_contract
 
 
 class DeliveryError(ValueError):
@@ -118,6 +119,7 @@ class JiraConfig:
     issue_type: str
     required_fields: tuple[str, ...] = ("summary", "description", "project", "issuetype", "labels")
     field_mapping: tuple[tuple[str, str], ...] = ()
+    credential_version: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
         try:
@@ -133,6 +135,11 @@ class JiraConfig:
         if (not self.email.strip() or not self.api_token.strip()
                 or ":" in self.email or any(ord(char) < 32 for char in self.email + self.api_token)):
             raise DeliveryError("Valid server-side Jira credentials are required.")
+        if self.credential_version is not None and (
+                not isinstance(self.credential_version, str)
+                or not self.credential_version.strip()
+                or any(ord(char) < 32 for char in self.credential_version)):
+            raise DeliveryError("Jira credential version is invalid.")
         mapping = dict(self.field_mapping)
         if len(mapping) != len(self.field_mapping):
             raise DeliveryError("Jira custom field mappings must use unique field IDs.")
@@ -148,12 +155,42 @@ def jira_config_from_env(env=None):
     env = os.environ if env is None else env
     if env.get("RBI_JIRA_ENABLED") != "1":
         return None
+    if env.get("RBI_ENVIRONMENT") == "staging":
+        raise DeliveryError("Jira is disabled in staging.")
+    if env.get("RBI_ENVIRONMENT") == "production":
+        try:
+            require_contract(env)
+        except ManagedSecretError as exc:
+            raise DeliveryError("Managed Jira secret contract is invalid.") from exc
+    credentials = {}
+    managed_credentials = env.get("RBI_JIRA_CREDENTIALS_JSON")
+    if managed_credentials:
+        try:
+            credentials = json.loads(managed_credentials)
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise DeliveryError("Managed Jira credentials are invalid.") from exc
+        if (not isinstance(credentials, dict) or
+                not isinstance(credentials.get("email"), str) or
+                not isinstance(credentials.get("api_token"), str)):
+            raise DeliveryError("Managed Jira credentials are invalid.")
+    elif env.get("RBI_ENVIRONMENT") in {"staging", "production"}:
+        raise DeliveryError("Managed Jira credentials are required.")
+    else:
+        credentials = {
+            "email": env.get("RBI_JIRA_EMAIL", ""),
+            "api_token": env.get("RBI_JIRA_API_TOKEN", ""),
+        }
+    try:
+        credential_version = required_value(env, "RBI_JIRA_CREDENTIAL_VERSION").value if managed_credentials else None
+    except ManagedSecretError as exc:
+        raise DeliveryError("Managed Jira credential version is required.") from exc
     config = JiraConfig(
         env.get("RBI_JIRA_BASE_URL", ""),
-        env.get("RBI_JIRA_EMAIL", ""),
-        env.get("RBI_JIRA_API_TOKEN", ""),
+        credentials["email"],
+        credentials["api_token"],
         env.get("RBI_JIRA_PROJECT", ""),
         env.get("RBI_JIRA_ISSUE_TYPE", ""),
+        credential_version=credential_version,
     )
     required = env.get("RBI_JIRA_REQUIRED_FIELDS", "")
     if required:

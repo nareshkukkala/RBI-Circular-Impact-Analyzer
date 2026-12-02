@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-01-2026 00:00
-last_updated: 02-12-2026 00:47
+last_updated: 02-12-2026 02:00
 project: RBI Circular Impact Analyzer — Phase 2 Production Pilot
 project_key: NOKEY
 tracking_system: file-system
@@ -53,7 +53,7 @@ development_status:
   3-1-authenticate-users-through-hosted-identity: done
   3-2-manage-workspace-memberships-and-grants: done
   3-3-enforce-isolation-across-application-and-background-access: review
-  3-4-manage-secrets-and-credential-rotation: backlog
+  3-4-manage-secrets-and-credential-rotation: review
   epic-3-retrospective: optional
 
   epic-4: backlog

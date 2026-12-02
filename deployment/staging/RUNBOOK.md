@@ -12,7 +12,7 @@ This runbook describes the controlled staging boundary for the RBI Circular Impa
   ```
 
 - Build the Story 1.2 image and pass its immutable ECR digest as `ArtifactImageUri`. Do not pass a mutable tag.
-- Create staging-only Secrets Manager secrets for the application, JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. The OIDC secret must contain only staging JSON configuration with `issuer`, `audience`, and a shared durable `revocation_file` path, plus optional `jwks_url`; it must point to the staging Cognito user pool. Pass only their ARNs; never put secret values in this repository or a parameter file.
+- Create staging-only Secrets Manager secrets for JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. The OIDC secret must contain only staging JSON configuration with `issuer`, `audience`, and a shared durable `revocation_file` path, plus optional `jwks_url`; it must point to the staging Cognito user pool. Pass only their ARNs; never put secret values in this repository or a parameter file. An unused application secret is not injected.
 - Confirm `StagingBucket` is private, versioned, and KMS-encrypted. The task receives it as `RBI_ARTIFACT_BUCKET` and the staging KMS key as `RBI_ARTIFACT_KMS_KEY_ID`; verify object keys remain under the workspace prefix and cross-environment reads are denied.
 - Run retention only from an authorized purge runtime after the customer policy is approved. Supply `RBI_RETENTION_POLICY_JSON` and execute `python3 -m circular_app.retention --sqlite /absolute/path/workspace.sqlite3 --dry-run` for evaluation; after reviewing the content-free summary, use `--confirm-purge` for deletion. The application ECS task role does not receive object-delete permission.
 - Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
@@ -35,14 +35,16 @@ export RBI_ACCOUNTS_FILE=/tmp/rbi-staging-accounts.json
 install -d -m 700 "$RBI_DATA_DIR"
 install -m 600 /dev/null "$RBI_ACCOUNTS_FILE"
 export RBI_ENVIRONMENT=staging
+export RBI_SECRET_NAMESPACE=staging
+export RBI_SECRET_CONTRACT_VERSION=1
+export RBI_SECRET_ROTATION_MODE=force-new-deployment
 export RBI_STAGING_ACCOUNT_ID=111122223333
 export RBI_PRODUCTION_ACCOUNT_ID=444455556666
 export RBI_STAGING_ORIGIN=https://staging.example.test
 export RBI_PRODUCTION_ORIGIN=https://app.example.test
-export RBI_STAGING_APP_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-app
-export RBI_STAGING_ACCOUNTS_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-accounts
-export RBI_STAGING_DATABASE_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-db
-export RBI_STAGING_OIDC_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-oidc
+export RBI_STAGING_ACCOUNTS_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-accounts
+export RBI_STAGING_DATABASE_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-db
+export RBI_STAGING_OIDC_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-oidc
 export RBI_STAGING_DEPLOY_APPROVAL=approved
 python3 -m deployment.staging.validate
 ```
@@ -64,7 +66,6 @@ aws cloudformation deploy \
     ProductionAccountId=PRODUCTION_ACCOUNT_ID \
     StagingOrigin=https://staging.APPROVED_DOMAIN \
     ProductionOrigin=https://APPROVED_PRODUCTION_DOMAIN \
-    StagingAppSecretArn=STAGING_APP_SECRET_ARN \
     StagingAccountsSecretArn=STAGING_ACCOUNTS_SECRET_ARN \
     StagingDatabaseSecretArn=STAGING_DATABASE_SECRET_ARN \
     StagingOidcSecretArn=STAGING_OIDC_SECRET_ARN \
@@ -104,6 +105,29 @@ Run the environment-boundary checks before sign-off:
 - The staging account differs from the production account and the staging origin differs from the production origin.
 - Synthetic fixtures are present; no customer or production document is loaded.
 - Cross-environment reads and writes are denied and the denial evidence contains no secret or document content.
+
+## Credential rotation
+
+The Platform/Security owner publishes the replacement version in the staging namespace, keeps the old version valid, and prepares a task-definition/configuration revision with `RBI_SECRET_ROTATION_MODE=force-new-deployment`. After approval, force replacement of web and worker tasks, then verify `/health/live`, `/health/ready`, hosted identity/revocation, authorization boundaries, migration readiness, backup/restore, disabled Jira, and a synthetic workflow. Compare only provider version IDs and safe correlation IDs; never copy a secret value into evidence.
+
+Use the provider sequence below with placeholders only; never substitute a secret value in a command or evidence record:
+
+```sh
+# Publish the new version through the approved secret-management workflow.
+export NEW_SECRET_VERSION_ID=PROVIDER_VERSION_ID
+aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --force-new-deployment --region ap-south-1
+aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --region ap-south-1
+aws secretsmanager describe-secret --secret-id "$SECRET_ARN" --version-id "$NEW_SECRET_VERSION_ID" \
+  --query 'VersionIdsToStages' --output json
+aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+  --query 'services[0].deployments[].{id:id,taskDefinition:taskDefinition,status:status}' --output json
+curl --fail --silent --show-error "$STAGING_ORIGIN/health/live"
+curl --fail --silent --show-error "$STAGING_ORIGIN/health/ready"
+# Verify the new version/task/deployment IDs and all health checks before revocation.
+secure-secret-revoke-version --secret-id "$SECRET_ARN" --version-id OLD_PROVIDER_VERSION_ID --reason ROTATION_VERIFIED
+```
+
+Revoke the old version only after all replacement checks pass. On failure, keep the old version, roll back to the retained image/configuration pair, and record a safe failure code. Provider-side ECS image/task-definition, Secrets Manager version, CloudWatch log, backup, transfer, and live cutover evidence must be collected by an authorized staging operator; checked-in tests do not claim that evidence.
 
 ## Teardown
 

@@ -41,7 +41,7 @@ aws cloudformation deploy \
   --parameter-overrides "${ROLLBACK_OVERRIDES[@]}"
 ```
 
-The parameter document is a JSON object containing only non-secret `ParameterKey: ParameterValue` pairs; keep it outside the repository.
+The parameter document is a JSON object containing only non-secret `ParameterKey: ParameterValue` pairs; keep it outside the repository. Secret rotation is independent: never put a secret value or secret payload in this file. If a new version was applied, restore the previous task/configuration reference while the old version remains valid; revoke it only after the replacement is verified or the rollback is complete.
 
 Review the change set and confirm that only application/configuration resources change. It must not delete or replace the bucket, database, encryption key, queue, or retained log evidence. Confirm the previous digest, stack, staging account, region, and parameter-document digest. A release owner must approve the change set before execution:
 

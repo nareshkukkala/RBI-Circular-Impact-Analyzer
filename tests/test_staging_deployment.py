@@ -33,12 +33,13 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertIn("AccountBoundary", self.template["Rules"])
 
     def test_secret_inputs_are_references_without_defaults_or_values(self):
-        secret_names = {"StagingAppSecretArn", "StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn"}
+        secret_names = {"StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn"}
         for name in secret_names:
             parameter = self.parameters[name]
             self.assertTrue(parameter["NoEcho"], name)
             self.assertNotIn("Default", parameter, name)
             self.assertIn("secretsmanager:ap-south-1", parameter["AllowedPattern"], name)
+            self.assertIn("staging", parameter["AllowedPattern"], name)
         serialized = TEMPLATE_PATH.read_text(encoding="utf-8").lower()
         for forbidden in ("safe-password", "api_token", "password123", "client_secret_value"):
             self.assertNotIn(forbidden, serialized)
@@ -82,6 +83,9 @@ class StagingDeploymentTests(unittest.TestCase):
             self.assertEqual(environment.get("RBI_AUTH_MODE"), "oidc" if task is web else None)
             self.assertEqual(environment["RBI_ARTIFACT_BUCKET"], {"Ref": "StagingBucket"})
             self.assertEqual(environment["RBI_ARTIFACT_KMS_KEY_ID"], {"Fn::GetAtt": ["StagingKey", "Arn"]})
+            self.assertEqual(environment["RBI_SECRET_NAMESPACE"], "staging")
+            self.assertEqual(environment["RBI_SECRET_CONTRACT_VERSION"], "1")
+            self.assertEqual(environment["RBI_SECRET_ROTATION_MODE"], "force-new-deployment")
         web_environment = {item["Name"]: item["Value"] for item in web["ContainerDefinitions"][0]["Environment"]}
         self.assertEqual(web_environment["RBI_OIDC_ISSUER"], {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${StagingUserPool}"})
         self.assertEqual(web_environment["RBI_OIDC_AUDIENCE"], {"Ref": "StagingUserPoolClient"})
@@ -118,6 +122,9 @@ class StagingDeploymentTests(unittest.TestCase):
             "RBI_ARTIFACT_KMS_KEY_ID",
             "RBI_RETENTION_POLICY_JSON",
             "--dry-run",
+            "--force-new-deployment",
+            "describe-secret",
+            "secure-secret-revoke-version",
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected.lower(), runbook.lower())
@@ -170,11 +177,13 @@ class StagingDeploymentTests(unittest.TestCase):
                 "RBI_DATA_DIR": str(data_dir),
                 "RBI_ACCOUNTS_FILE": str(accounts),
                 "RBI_ENVIRONMENT": "staging",
+                "RBI_SECRET_NAMESPACE": "staging",
+                "RBI_SECRET_CONTRACT_VERSION": "1",
+                "RBI_SECRET_ROTATION_MODE": "force-new-deployment",
                 "RBI_STAGING_ACCOUNT_ID": "111122223333",
                 "RBI_PRODUCTION_ACCOUNT_ID": "444455556666",
                 "RBI_STAGING_ORIGIN": "https://staging.example.test",
                 "RBI_PRODUCTION_ORIGIN": "https://app.example.test",
-                "RBI_STAGING_APP_SECRET_ARN": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-app",
                 "RBI_STAGING_ACCOUNTS_SECRET_ARN": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-accounts",
                 "RBI_STAGING_DATABASE_SECRET_ARN": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-db",
                 "RBI_STAGING_OIDC_SECRET_ARN": "arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-oidc",
@@ -188,7 +197,10 @@ class StagingDeploymentTests(unittest.TestCase):
                 dict(valid, RBI_STAGING_ORIGIN=valid["RBI_PRODUCTION_ORIGIN"]),
                 dict(valid, RBI_STAGING_ORIGIN="https://APP.EXAMPLE.TEST:443"),
                 dict(valid, RBI_STAGING_DEPLOY_APPROVAL="pending"),
-                dict(valid, RBI_STAGING_APP_SECRET_ARN="arn:aws:secretsmanager:ap-south-1:444455556666:secret:prod"),
+                dict(valid, RBI_SECRET_NAMESPACE="production"),
+                dict(valid, RBI_STAGING_DATABASE_SECRET_ARN="arn:aws:secretsmanager:us-east-1:111122223333:secret:staging-db"),
+                dict(valid, RBI_STAGING_OIDC_SECRET_ARN="arn:aws:secretsmanager:ap-south-1:444455556666:secret:staging-oidc"),
+                dict(valid, RBI_STAGING_ACCOUNTS_SECRET_ARN="arn:aws:secretsmanager:ap-south-1:111122223333:secret:production-accounts"),
             ):
                 with self.subTest(invalid=invalid), self.assertRaises(StagingConfigurationError) as error:
                     from_env(invalid)
@@ -199,6 +211,10 @@ class StagingDeploymentTests(unittest.TestCase):
             data_dir = Path(temp) / "data"
             environment = {
                 "RBI_DATA_DIR": str(data_dir),
+                "RBI_ENVIRONMENT": "staging",
+                "RBI_SECRET_NAMESPACE": "staging",
+                "RBI_SECRET_CONTRACT_VERSION": "1",
+                "RBI_SECRET_ROTATION_MODE": "force-new-deployment",
                 "RBI_STAGING_ACCOUNTS_JSON": json.dumps([
                     {"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}
                 ]),
@@ -222,6 +238,10 @@ class StagingDeploymentTests(unittest.TestCase):
             data_dir = Path(temp) / "data"
             environment = {
                 "RBI_DATA_DIR": str(data_dir),
+                "RBI_ENVIRONMENT": "staging",
+                "RBI_SECRET_NAMESPACE": "staging",
+                "RBI_SECRET_CONTRACT_VERSION": "1",
+                "RBI_SECRET_ROTATION_MODE": "force-new-deployment",
                 "RBI_STAGING_ACCOUNTS_JSON": json.dumps([
                     {"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}
                 ]),
@@ -241,6 +261,10 @@ class StagingDeploymentTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             environment = {
                 "RBI_DATA_DIR": str(Path(temp) / "data"),
+                "RBI_ENVIRONMENT": "staging",
+                "RBI_SECRET_NAMESPACE": "staging",
+                "RBI_SECRET_CONTRACT_VERSION": "1",
+                "RBI_SECRET_ROTATION_MODE": "force-new-deployment",
                 "RBI_STAGING_ACCOUNTS_JSON": json.dumps([
                     {"name": "analyst", "role": "analyst", "password": "safe-password-123", "entities": None}
                 ]),
@@ -258,6 +282,42 @@ class StagingDeploymentTests(unittest.TestCase):
                 process.wait.assert_called_once_with()
                 account_path = Path(os.environ["RBI_ACCOUNTS_FILE"])
             self.assertFalse(account_path.exists())
+
+    def test_manifest_rejects_wildcard_cross_environment_and_mismatched_task_secret_bindings(self):
+        mutations = []
+        wildcard = copy.deepcopy(self.template)
+        wildcard["Resources"]["EcsExecutionRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][0]["Resource"] = "*"
+        mutations.append(wildcard)
+        cross_environment = copy.deepcopy(self.template)
+        cross_environment["Resources"]["EcsExecutionRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][0]["Resource"][0] = {"Ref": "ProductionSecretArn"}
+        mutations.append(cross_environment)
+        mismatched_task = copy.deepcopy(self.template)
+        mismatched_task["Resources"]["WebTaskDefinition"]["Properties"]["ContainerDefinitions"][0]["Secrets"][0]["ValueFrom"] = {"Ref": "ProductionSecretArn"}
+        mutations.append(mismatched_task)
+        wildcard_kms = copy.deepcopy(self.template)
+        wildcard_kms["Resources"]["EcsExecutionRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][1]["Resource"] = "*"
+        mutations.append(wildcard_kms)
+        for index, mutated in enumerate(mutations):
+            with self.subTest(index=index), TemporaryDirectory() as temp:
+                path = Path(temp) / "mutated.json"
+                path.write_text(json.dumps(mutated), encoding="utf-8")
+                with self.assertRaises(StagingConfigurationError) as error:
+                    validate_manifest(path)
+                self.assertIn("SECRET", error.exception.code)
+
+    def test_staging_entrypoint_rejects_wrong_environment_contract(self):
+        with TemporaryDirectory() as temp:
+            environment = {
+                "RBI_ENVIRONMENT": "staging",
+                "RBI_SECRET_NAMESPACE": "production",
+                "RBI_SECRET_CONTRACT_VERSION": "1",
+                "RBI_SECRET_ROTATION_MODE": "force-new-deployment",
+                "RBI_DATA_DIR": str(Path(temp) / "data"),
+                "RBI_STAGING_ACCOUNTS_JSON": "[]",
+            }
+            with self.assertRaises(SystemExit) as error:
+                prepare_environment(environment)
+            self.assertIn("STAGING_SECRET_CONTRACT_INVALID", str(error.exception))
 
 
 if __name__ == "__main__":

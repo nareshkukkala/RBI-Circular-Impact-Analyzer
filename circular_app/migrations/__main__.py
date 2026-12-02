@@ -8,6 +8,7 @@ import sys
 
 from . import MigrationError, schema_ready
 from .transfer import export_sqlite, import_snapshot
+from ..config import ConfigurationError, managed_service_values
 
 
 def _sqlite_connect(path):
@@ -22,6 +23,16 @@ def main(argv=None):
     parser.add_argument("--import-snapshot", type=Path)
     args = parser.parse_args(argv)
     try:
+        environment = os.environ.get("RBI_ENVIRONMENT", "development")
+        if environment in {"staging", "production"}:
+            try:
+                managed_service_values(os.environ, environment)
+            except ConfigurationError as exc:
+                failure = MigrationError("managed database and artifact secrets are unavailable")
+                failure.code = "MIGRATIONS_SECRET_CONTRACT_INVALID"
+                raise failure from exc
+            if args.sqlite is not None:
+                raise MigrationError("managed environments cannot use SQLite")
         database_url = os.environ.get("RBI_DATABASE_URL", "")
         if database_url:
             if args.sqlite is not None or args.export_snapshot:

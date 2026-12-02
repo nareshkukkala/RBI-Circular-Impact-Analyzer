@@ -60,14 +60,16 @@ jobs:
           RBI_DATA_DIR: ${{ runner.temp }}/rbi-staging-data
           RBI_ACCOUNTS_FILE: ${{ runner.temp }}/rbi-staging-accounts.json
           RBI_ENVIRONMENT: staging
+          RBI_SECRET_NAMESPACE: staging
+          RBI_SECRET_CONTRACT_VERSION: '1'
+          RBI_SECRET_ROTATION_MODE: force-new-deployment
           RBI_STAGING_ACCOUNT_ID: '111122223333'
           RBI_PRODUCTION_ACCOUNT_ID: '444455556666'
           RBI_STAGING_ORIGIN: https://staging.example.test
           RBI_PRODUCTION_ORIGIN: https://app.example.test
-          RBI_STAGING_APP_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-app
-          RBI_STAGING_ACCOUNTS_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-accounts
-          RBI_STAGING_DATABASE_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-db
-          RBI_STAGING_OIDC_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:synthetic-oidc
+          RBI_STAGING_ACCOUNTS_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-accounts
+          RBI_STAGING_DATABASE_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-db
+          RBI_STAGING_OIDC_SECRET_ARN: arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-oidc
           RBI_STAGING_DEPLOY_APPROVAL: approved
         run: |
           install -d -m 700 "$RBI_DATA_DIR"
@@ -76,6 +78,9 @@ jobs:
 
       - name: Run release contract checks
         run: python scripts/verify_release.py
+
+      - name: Run deterministic leak scan
+        run: python scripts/scan_leaks.py --marker rbi-ci-synthetic-leak-marker
 
       - name: Run PostgreSQL integration contracts
         env:

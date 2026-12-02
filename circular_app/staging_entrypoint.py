@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from .access import configured_accounts
+from .secrets import ManagedSecretError, SecretContract
 
 
 def _fail(code):
@@ -19,6 +20,11 @@ def _fail(code):
 def prepare_environment(env=None):
     """Materialize staging account and hosted-identity configuration safely."""
     env = os.environ if env is None else env
+    if env.get("RBI_ENVIRONMENT") == "staging":
+        try:
+            SecretContract.from_env(env, required=True)
+        except ManagedSecretError:
+            _fail("STAGING_SECRET_CONTRACT_INVALID")
     raw_accounts = env.get("RBI_STAGING_ACCOUNTS_JSON")
     data_dir_value = env.get("RBI_DATA_DIR")
     if not raw_accounts or not data_dir_value:

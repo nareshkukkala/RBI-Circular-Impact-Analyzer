@@ -1,6 +1,6 @@
 """Hosted identity verification and authentication-gate coverage."""
 
-from base64 import urlsafe_b64encode
+from base64 import urlsafe_b64decode, urlsafe_b64encode
 from io import BytesIO, StringIO
 import hashlib
 import importlib
@@ -98,7 +98,10 @@ class IdentityTests(unittest.TestCase):
 
     def test_malformed_expired_wrong_scope_and_unsupported_algorithm_fail_closed(self):
         valid = token(claims())
-        bad_signature = valid[:-1] + ("A" if valid[-1] != "A" else "B")
+        valid_parts = valid.split(".")
+        signature = bytearray(urlsafe_b64decode(valid_parts[2] + "=="))
+        signature[0] ^= 1
+        bad_signature = ".".join((*valid_parts[:2], encoded(bytes(signature))))
         cases = (
             "Bearer malformed",
             "Bearer " + bad_signature,
@@ -191,6 +194,11 @@ class IdentityTests(unittest.TestCase):
         values = {
             "RBI_DATA_DIR": str(data_dir), "RBI_ACCOUNTS_FILE": str(accounts),
             "RBI_ENVIRONMENT": "production", "RBI_AUTH_MODE": "oidc",
+            "RBI_SECRET_NAMESPACE": "production", "RBI_SECRET_CONTRACT_VERSION": "1",
+            "RBI_SECRET_ROTATION_MODE": "force-new-deployment",
+            "RBI_DATABASE_URL": "postgresql://db.example.test:5432/rbi",
+            "RBI_ARTIFACT_BUCKET": "rbi-production-artifacts",
+            "RBI_ARTIFACT_KMS_KEY_ID": "arn:aws:kms:ap-south-1:111122223333:key/production",
             "RBI_OIDC_PROVIDER": "cognito", "RBI_OIDC_ISSUER": ISSUER,
             "RBI_OIDC_AUDIENCE": AUDIENCE, "RBI_OIDC_REVOCATION_FILE": str(revocation),
         }
@@ -198,7 +206,10 @@ class IdentityTests(unittest.TestCase):
         def factory(*args, **kwargs):
             captured.update(kwargs)
             return "app"
-        with patch.dict(os.environ, values, clear=False):
+        with patch.dict(os.environ, {
+            **values, "RBI_ENVIRONMENT": "test", "RBI_DATABASE_URL": "",
+            "RBI_ARTIFACT_BUCKET": "", "RBI_ARTIFACT_KMS_KEY_ID": "",
+        }, clear=False):
             wsgi = importlib.import_module("circular_app.wsgi")
             result = wsgi.create_app(values, store_factory=lambda path: object(), application_factory=factory)
         self.assertEqual(result, "app")

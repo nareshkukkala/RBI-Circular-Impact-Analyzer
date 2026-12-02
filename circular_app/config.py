@@ -8,6 +8,7 @@ import stat
 from urllib.parse import urlsplit
 
 from .identity import IdentityConfig
+from .secrets import ManagedSecretError, SecretContract
 
 
 class ConfigurationError(ValueError):
@@ -15,6 +16,44 @@ class ConfigurationError(ValueError):
 
 
 RETENTION_PATTERN = re.compile(r"[1-9][0-9]{0,3}\Z")
+POSTGRES_SCHEMES = {"postgres", "postgresql"}
+BUCKET_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])?\Z")
+KMS_KEY_PATTERN = re.compile(r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+\Z")
+
+
+def managed_service_values(env, environment=None):
+    """Validate the shared DB/object-storage contract for managed runtimes."""
+    env = os.environ if env is None else env
+    environment = environment or str(env.get("RBI_ENVIRONMENT", "development")).strip().lower()
+    if environment in {"staging", "production"}:
+        try:
+            SecretContract.from_env(env, required=True)
+        except ManagedSecretError as exc:
+            raise ConfigurationError("Managed secret contract is invalid.") from exc
+    database_value = env.get("RBI_DATABASE_URL", "")
+    if environment in {"staging", "production"} and (not isinstance(database_value, str) or not database_value.strip()):
+        raise ConfigurationError("RBI_DATABASE_URL is required for managed environments.")
+    database_url = database_value.strip() if isinstance(database_value, str) else ""
+    if database_url:
+        try:
+            parsed = urlsplit(database_url)
+        except ValueError as exc:
+            raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.") from exc
+        if parsed.scheme not in POSTGRES_SCHEMES or not parsed.hostname or any(char.isspace() for char in database_url):
+            raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.")
+    artifact_value = env.get("RBI_ARTIFACT_BUCKET", "")
+    kms_value = env.get("RBI_ARTIFACT_KMS_KEY_ID", "")
+    artifact_bucket = artifact_value.strip() if isinstance(artifact_value, str) else ""
+    artifact_kms_key_id = kms_value.strip() if isinstance(kms_value, str) else ""
+    if artifact_bucket and not BUCKET_PATTERN.fullmatch(artifact_bucket):
+        raise ConfigurationError("RBI_ARTIFACT_BUCKET must be a valid object-storage bucket name.")
+    if bool(artifact_bucket) != bool(artifact_kms_key_id):
+        raise ConfigurationError("RBI_ARTIFACT_BUCKET and RBI_ARTIFACT_KMS_KEY_ID must be configured together.")
+    if environment in {"staging", "production"} and not artifact_bucket:
+        raise ConfigurationError("Managed environments require encrypted object storage.")
+    if artifact_kms_key_id and not KMS_KEY_PATTERN.fullmatch(artifact_kms_key_id):
+        raise ConfigurationError("RBI_ARTIFACT_KMS_KEY_ID must be a customer-managed KMS key ARN.")
+    return database_url or None, artifact_bucket or None, artifact_kms_key_id or None
 
 
 @dataclass(frozen=True)
@@ -28,6 +67,7 @@ class RuntimeConfig:
     environment: str = "development"
     auth_mode: str = "local"
     identity_config: IdentityConfig | None = None
+    secret_contract: SecretContract | None = None
 
     @property
     def database_path(self):
@@ -54,27 +94,16 @@ class RuntimeConfig:
             raise ConfigurationError("RBI_AUTH_MODE must be local or oidc.")
         if auth_mode == "local" and environment in {"staging", "production"}:
             raise ConfigurationError("Hosted identity is required in staging and production.")
+        try:
+            secret_contract = SecretContract.from_env(env, required=environment in {"staging", "production"})
+        except ManagedSecretError as exc:
+            raise ConfigurationError("Managed secret contract is invalid.") from exc
         raw_retention = env.get("RBI_AUDIT_RETENTION_DAYS", "")
         if raw_retention and not RETENTION_PATTERN.fullmatch(raw_retention):
             raise ConfigurationError(
                 "RBI_AUDIT_RETENTION_DAYS must be a positive day count up to 9999."
             )
-        database_url = env.get("RBI_DATABASE_URL", "").strip()
-        if database_url:
-            try:
-                parsed = urlsplit(database_url)
-            except ValueError as exc:
-                raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.") from exc
-            if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname or any(char.isspace() for char in database_url):
-                raise ConfigurationError("RBI_DATABASE_URL must be a PostgreSQL URL.")
-        artifact_bucket = env.get("RBI_ARTIFACT_BUCKET", "").strip() or None
-        artifact_kms_key_id = env.get("RBI_ARTIFACT_KMS_KEY_ID", "").strip() or None
-        if artifact_bucket and not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{1,61}[a-z0-9])?", artifact_bucket):
-            raise ConfigurationError("RBI_ARTIFACT_BUCKET must be a valid object-storage bucket name.")
-        if bool(artifact_bucket) != bool(artifact_kms_key_id):
-            raise ConfigurationError("RBI_ARTIFACT_BUCKET and RBI_ARTIFACT_KMS_KEY_ID must be configured together.")
-        if artifact_kms_key_id and not re.fullmatch(r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+", artifact_kms_key_id):
-            raise ConfigurationError("RBI_ARTIFACT_KMS_KEY_ID must be a customer-managed KMS key ARN.")
+        database_url, artifact_bucket, artifact_kms_key_id = managed_service_values(env, environment)
         identity_config = None
         if auth_mode == "oidc":
             provider_value = env.get("RBI_OIDC_PROVIDER", "cognito")
@@ -120,6 +149,7 @@ class RuntimeConfig:
             data_dir, accounts_file, int(raw_retention) if raw_retention else None,
             database_url or None, artifact_bucket, artifact_kms_key_id,
             environment, auth_mode, identity_config,
+            secret_contract,
         )
 
     @staticmethod

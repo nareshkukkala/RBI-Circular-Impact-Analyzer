@@ -18,6 +18,7 @@ from time import monotonic
 from .migrations import CURRENT_SCHEMA_VERSION
 from .artifacts import ArtifactScope, read_artifact, record_from_row
 from .migrations.transfer import export_sqlite, import_snapshot
+from .secrets import ManagedSecretError, required_value, require_contract
 from .sources import Store
 
 
@@ -116,12 +117,15 @@ def _signature(manifest, hmac_key):
     return hmac.new(hmac_key, _manifest_bytes(manifest), hashlib.sha256).hexdigest()
 
 
-def _read_key_file(path):
-    path = _safe_file(path)
-    key = path.read_bytes()
-    if len(key) < 16:
-        raise BackupError("backup authentication key is too short")
-    return key
+def managed_hmac_key(env=None, name="RBI_BACKUP_HMAC_KEY"):
+    """Read the provider-injected backup key without accepting an operator file."""
+    env = os.environ if env is None else env
+    try:
+        if env.get("RBI_ENVIRONMENT") in {"staging", "production"}:
+            require_contract(env)
+        return required_value(env, name, minimum_length=16).value.encode("utf-8")
+    except (ManagedSecretError, UnicodeEncodeError) as exc:
+        raise BackupError("managed backup authentication key is unavailable") from exc
 
 
 def _decode_snapshot(path):
@@ -405,11 +409,11 @@ def main(argv=None):
     restore.add_argument("--backup", required=True, type=Path)
     restore.add_argument("--sqlite", required=True, type=Path)
     restore.add_argument("--operator-action", required=True, choices=sorted(SAFE_ACTIONS))
-    create.add_argument("--hmac-key-file", required=True, type=Path)
-    restore.add_argument("--hmac-key-file", required=True, type=Path)
+    create.add_argument("--hmac-key-env", default="RBI_BACKUP_HMAC_KEY")
+    restore.add_argument("--hmac-key-env", default="RBI_BACKUP_HMAC_KEY")
     args = parser.parse_args(argv)
     try:
-        key = _read_key_file(args.hmac_key_file)
+        key = managed_hmac_key(name=args.hmac_key_env)
         result = create_backup(args.sqlite, args.output, key, args.workspace_key) if args.command == "create" else restore_backup(args.backup, args.sqlite, args.operator_action, key)
     except (BackupError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         parser.error(str(exc))
