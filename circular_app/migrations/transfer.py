@@ -196,6 +196,8 @@ def _validate_job_tables(tables, workspace_key):
         if decoded["job_id"] in jobs:
             raise MigrationError("transfer durable job IDs are duplicated")
         jobs[decoded["job_id"]] = decoded
+    if any(row["parent_job_id"] is not None and row["parent_job_id"] not in jobs for row in jobs.values()):
+        raise MigrationError("transfer durable job parent is missing")
     stage_keys = set()
     for row in tables["durable_job_stage"]:
         decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["durable_job_stage"]}
@@ -229,10 +231,11 @@ def _validate_job_tables(tables, workspace_key):
                 or not isinstance(decoded["request_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}", decoded["request_fingerprint"])
                 or decoded["prior_job_id"] not in jobs or decoded["result_job_id"] not in jobs
                 or decoded["stage"] != jobs[decoded["prior_job_id"]]["stage"]
+                or decoded["stage"] != jobs[decoded["result_job_id"]]["stage"]
                 or decoded["mode"] not in {"same_run", "new_run", "manual_review"}
                 or decoded["request_key"] in retry_keys):
             raise MigrationError("transfer durable job retry is invalid")
-        if decoded["mode"] == "same_run" and decoded["result_job_id"] != decoded["prior_job_id"]:
+        if decoded["mode"] in {"same_run", "manual_review"} and decoded["result_job_id"] != decoded["prior_job_id"]:
             raise MigrationError("transfer durable job retry lineage is invalid")
         if decoded["mode"] == "new_run" and jobs[decoded["result_job_id"]]["parent_job_id"] != decoded["prior_job_id"]:
             raise MigrationError("transfer durable job retry parent is invalid")

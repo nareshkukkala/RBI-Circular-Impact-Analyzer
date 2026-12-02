@@ -133,11 +133,12 @@ def _version(value, default):
     return value
 
 
-def _safe_status(row, stages):
+def _safe_status(row, stages, next_run_id=None):
     return {
         "job_id": row["job_id"],
         "run_id": row["run_id"],
         "parent_job_id": row["parent_job_id"],
+        "next_run_id": next_run_id,
         "status": row["status"],
         "stage": row["current_stage"],
         "progress": max(0, min(100, int(row["progress"]))),
@@ -200,10 +201,15 @@ class DurableJobService:
                                         membership_version=envelope.membership_version, request_id=envelope.request_id)
         raise AuthorizationDenied("authorization_denied")
 
-    def _audit(self, db, workspace_key, job_id, run_id, stage, event, key, progress=None, code=None):
+    def _audit(self, db, workspace_key, job_id, run_id, stage, event, key, progress=None, code=None, created_at=None):
+        if created_at is None:
+            return db.execute(
+                "INSERT OR IGNORE INTO durable_job_audit (workspace_key,job_id,run_id,stage,event,idempotency_key,progress,code) VALUES (?,?,?,?,?,?,?,?)",
+                (workspace_key, job_id, run_id, stage, event, key, progress, code),
+            )
         return db.execute(
-            "INSERT OR IGNORE INTO durable_job_audit (workspace_key,job_id,run_id,stage,event,idempotency_key,progress,code) VALUES (?,?,?,?,?,?,?,?)",
-            (workspace_key, job_id, run_id, stage, event, key, progress, code),
+            "INSERT OR IGNORE INTO durable_job_audit (workspace_key,job_id,run_id,stage,event,idempotency_key,progress,code,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (workspace_key, job_id, run_id, stage, event, key, progress, code, created_at),
         )
 
     def _message(self, row):
@@ -371,7 +377,11 @@ class DurableJobService:
                 raise AuthorizationDenied("access_denied")
             current = require_context(context, self.store, entity=row["entity"] or None, revision=row["assessment_revision"])
             stages = db.execute("SELECT * FROM durable_job_stage WHERE job_id=? ORDER BY ordinal", (job_id,)).fetchall()
-        return _safe_status(row, stages)
+            child = db.execute(
+                "SELECT job_id FROM durable_job WHERE workspace_key=? AND parent_job_id=? ORDER BY created_at, job_id LIMIT 1",
+                (self.store.workspace_key, job_id),
+            ).fetchone()
+        return _safe_status(row, stages, child["job_id"] if child else None)
 
     def _processing_configuration(self, overrides=None):
         overrides = overrides or {}
@@ -435,25 +445,82 @@ class DurableJobService:
                 template_version=template_version,
                 configuration_version=configuration_version,
             )
-            prior_request = db.execute(
-                "SELECT * FROM durable_job_retry WHERE workspace_key=? AND request_key=?",
-                (self.store.workspace_key, idempotency_key),
-            ).fetchone()
-            if prior_request:
-                if prior_request["request_fingerprint"] != request_fingerprint or prior_request["prior_job_id"] != job_id:
-                    raise JobError("The retry idempotency key is already bound to a different request.", "idempotency_conflict")
-                result = db.execute(
-                    "SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?",
-                    (self.store.workspace_key, prior_request["result_job_id"]),
+            replay_publish = None
+            replay_job_id = None
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                prior_request = db.execute(
+                    "SELECT * FROM durable_job_retry WHERE workspace_key=? AND request_key=?",
+                    (self.store.workspace_key, idempotency_key),
                 ).fetchone()
-                if not result:
-                    raise JobError(code="retry_conflict")
-                stages = db.execute(
-                    "SELECT * FROM durable_job_stage WHERE job_id=? ORDER BY ordinal",
-                    (result["job_id"],),
-                ).fetchall()
-                return _safe_status(result, stages), False
-
+                if prior_request:
+                    if (prior_request["request_fingerprint"] != request_fingerprint
+                            or prior_request["prior_job_id"] != job_id
+                            or prior_request["stage"] != requested_stage):
+                        raise JobError("The retry idempotency key is already bound to a different request.", "idempotency_conflict")
+                    result = db.execute(
+                        "SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?",
+                        (self.store.workspace_key, prior_request["result_job_id"]),
+                    ).fetchone()
+                    if not result:
+                        raise JobError(code="retry_conflict")
+                    result_stage = db.execute(
+                        "SELECT * FROM durable_job_stage WHERE job_id=? AND stage=?",
+                        (result["job_id"], prior_request["stage"]),
+                    ).fetchone()
+                    if (result["status"] == "failed"
+                            and result["failure_code"] == "queue_publication_failed"
+                            and result_stage is not None
+                            and result_stage["failure_code"] == "queue_publication_failed"):
+                        db.execute(
+                            """UPDATE durable_job
+                               SET status='queued', completed_at=NULL, failure_code=NULL,
+                                   outcome_code=NULL, progress=0, next_action='worker_execution'
+                               WHERE workspace_key=? AND job_id=? AND status='failed'
+                                 AND failure_code='queue_publication_failed'""",
+                            (self.store.workspace_key, result["job_id"]),
+                        )
+                        db.execute(
+                            """UPDATE durable_job_stage
+                               SET status='queued', completed_at=NULL, failure_code=NULL,
+                                   outcome_code=NULL, progress=0
+                               WHERE job_id=? AND stage=? AND status='failed'
+                                 AND failure_code='queue_publication_failed'""",
+                            (result["job_id"], prior_request["stage"]),
+                        )
+                        self._audit(
+                            db, self.store.workspace_key, result["job_id"], result["run_id"],
+                            prior_request["stage"], "queue_republished",
+                            f"{self.store.workspace_key}:republish:{sha256(idempotency_key.encode('utf-8')).hexdigest()}",
+                        )
+                        replay_publish = db.execute(
+                            "SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?",
+                            (self.store.workspace_key, result["job_id"]),
+                        ).fetchone()
+                        replay_job_id = result["job_id"]
+                    else:
+                        stages = db.execute(
+                            "SELECT * FROM durable_job_stage WHERE job_id=? ORDER BY ordinal",
+                            (result["job_id"],),
+                        ).fetchall()
+                        child = db.execute(
+                            "SELECT job_id FROM durable_job WHERE workspace_key=? AND parent_job_id=? ORDER BY created_at, job_id LIMIT 1",
+                            (self.store.workspace_key, result["job_id"]),
+                        ).fetchone()
+                        return _safe_status(result, stages, child["job_id"] if child else None), False
+            if replay_publish is not None:
+                try:
+                    self.publisher.publish(self._message(replay_publish))
+                except JobError:
+                    self._fail_publication(replay_job_id, replay_publish["run_id"], requested_stage)
+                    raise
+                except Exception as exc:
+                    self._fail_publication(replay_job_id, replay_publish["run_id"], requested_stage)
+                    raise QueuePublicationError from exc
+                self._telemetry("retry_republished", replay_job_id, replay_publish["run_id"], requested_stage,
+                                retry_count=replay_publish["retry_count"], outcome="same_run",
+                                correlation_id=replay_publish["correlation_id"])
+                return self.status(replay_job_id, current), True
             current_source = db.execute(
                 "SELECT id, version, digest FROM source WHERE workspace_key=? AND id=?",
                 (self.store.workspace_key, row["source_id"]),
@@ -476,7 +543,6 @@ class DurableJobService:
             target_assessment_revision = row["assessment_revision"]
             target_profile = _decoded(row["profile_snapshot"], dict) if row["profile_snapshot"] is not None else None
             target_baseline = _decoded(row["baseline_snapshot"], dict) if row["baseline_snapshot"] is not None else None
-            reviewed_changed = False
             assessment_data = None
             if row["assessment"] is not None:
                 latest = db.execute(
@@ -486,18 +552,9 @@ class DurableJobService:
                 if not latest:
                     raise JobError(code="stale_input")
                 requested_revision = assessment_revision if assessment_revision is not None else row["assessment_revision"]
-                if latest["revision"] != row["assessment_revision"]:
-                    if assessment_revision != latest["revision"]:
-                        raise JobError(code="stale_input")
-                    reviewed_changed = True
-                if requested_revision != row["assessment_revision"]:
-                    reviewed_changed = True
-                assessment_row = latest if requested_revision == latest["revision"] else db.execute(
-                    "SELECT * FROM assessment_revision WHERE workspace_key=? AND assessment=? AND revision=?",
-                    (self.store.workspace_key, row["assessment"], requested_revision),
-                ).fetchone()
-                if not assessment_row:
+                if latest["revision"] != row["assessment_revision"] or requested_revision != row["assessment_revision"]:
                     raise JobError(code="stale_input")
+                assessment_row = latest
                 assessment_data = _decoded(assessment_row["payload"], dict)
                 target_assessment_revision = assessment_row["revision"]
                 if (assessment_data.get("source_id") != row["source_id"]
@@ -510,14 +567,18 @@ class DurableJobService:
             elif assessment_revision is not None:
                 raise JobError(code="stale_input")
 
-            configuration = self._processing_configuration({
+            runtime_configuration = self._processing_configuration()
+            supplied_configuration = {
                 "parser_version": parser_version,
                 "model_version": model_version,
                 "template_version": template_version,
                 "configuration_version": configuration_version,
-            })
+            }
+            if any(value is not None and value != runtime_configuration[key] for key, value in supplied_configuration.items()):
+                raise JobError(code="stale_input")
+            configuration = runtime_configuration
             configuration_changed = any(row[key] != value for key, value in configuration.items())
-            material_changed = source_changed or reviewed_changed
+            material_changed = source_changed
             recoverable_interrupted = (
                 stage_row["status"] == "running"
                 and stage_row["lease_expires_at"] is not None
@@ -540,15 +601,78 @@ class DurableJobService:
             }
             pinned_fingerprint = self._fingerprint(**fingerprint_values)
             now = _stamp(_now(self.clock))
-            request_audit_key = f"retry-request:{sha256(idempotency_key.encode('utf-8')).hexdigest()}"
+            request_audit_key = f"{self.store.workspace_key}:retry-request:{sha256(idempotency_key.encode('utf-8')).hexdigest()}"
             exhausted = int(row["retry_count"]) >= int(row["max_retries"])
             mode = "same_run"
             result_job_id = job_id
             publish_row = None
             created = False
+            replay_status = None
+            republish_existing = False
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                if exhausted and not (configuration_changed or material_changed):
+                prior_request = db.execute(
+                    "SELECT * FROM durable_job_retry WHERE workspace_key=? AND request_key=?",
+                    (self.store.workspace_key, idempotency_key),
+                ).fetchone()
+                if prior_request:
+                    if (prior_request["request_fingerprint"] != request_fingerprint
+                            or prior_request["prior_job_id"] != job_id
+                            or prior_request["stage"] != requested_stage):
+                        raise JobError("The retry idempotency key is already bound to a different request.", "idempotency_conflict")
+                    result = db.execute(
+                        "SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?",
+                        (self.store.workspace_key, prior_request["result_job_id"]),
+                    ).fetchone()
+                    if not result:
+                        raise JobError(code="retry_conflict")
+                    result_stage = db.execute(
+                        "SELECT * FROM durable_job_stage WHERE job_id=? AND stage=?",
+                        (result["job_id"], prior_request["stage"]),
+                    ).fetchone()
+                    if (result["status"] == "failed"
+                            and result["failure_code"] == "queue_publication_failed"
+                            and result_stage is not None
+                            and result_stage["failure_code"] == "queue_publication_failed"):
+                        db.execute(
+                            """UPDATE durable_job
+                               SET status='queued', completed_at=NULL, failure_code=NULL,
+                                   outcome_code=NULL, progress=0, next_action='worker_execution'
+                               WHERE workspace_key=? AND job_id=? AND status='failed'
+                                 AND failure_code='queue_publication_failed'""",
+                            (self.store.workspace_key, result["job_id"]),
+                        )
+                        db.execute(
+                            """UPDATE durable_job_stage
+                               SET status='queued', completed_at=NULL, failure_code=NULL,
+                                   outcome_code=NULL, progress=0
+                               WHERE job_id=? AND stage=? AND status='failed'
+                                 AND failure_code='queue_publication_failed'""",
+                            (result["job_id"], prior_request["stage"]),
+                        )
+                        self._audit(
+                            db, self.store.workspace_key, result["job_id"], result["run_id"],
+                            prior_request["stage"], "queue_republished",
+                            f"{self.store.workspace_key}:republish:{sha256(idempotency_key.encode('utf-8')).hexdigest()}",
+                        )
+                        publish_row = db.execute(
+                            "SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?",
+                            (self.store.workspace_key, result["job_id"]),
+                        ).fetchone()
+                        result_job_id = result["job_id"]
+                        created = True
+                        republish_existing = True
+                    else:
+                        stages = db.execute(
+                            "SELECT * FROM durable_job_stage WHERE job_id=? ORDER BY ordinal",
+                            (result["job_id"],),
+                        ).fetchall()
+                        child = db.execute(
+                            "SELECT job_id FROM durable_job WHERE workspace_key=? AND parent_job_id=? ORDER BY created_at, job_id LIMIT 1",
+                            (self.store.workspace_key, result["job_id"]),
+                        ).fetchone()
+                        replay_status = _safe_status(result, stages, child["job_id"] if child else None)
+                elif exhausted and not (configuration_changed or material_changed):
                     mode = "manual_review"
                     db.execute(
                         "UPDATE durable_job SET next_action='manual_review' WHERE workspace_key=? AND job_id=?",
@@ -582,6 +706,10 @@ class DurableJobService:
                          "queued", requested_stage, 0, 0, row["max_retries"], now, now,
                          "worker_execution", new_correlation),
                     )
+                    db.execute(
+                        "UPDATE durable_job SET next_action='view_next_run' WHERE workspace_key=? AND job_id=?",
+                        (self.store.workspace_key, job_id),
+                    )
                     old_stages = db.execute(
                         "SELECT * FROM durable_job_stage WHERE job_id=? ORDER BY ordinal",
                         (job_id,),
@@ -592,6 +720,8 @@ class DurableJobService:
                         new_progress = 0 if is_target else item["progress"]
                         new_attempts = 0 if is_target else item["attempts"]
                         new_retry_count = 0 if is_target else item["retry_count"]
+                        new_created = now if is_target else item["created_at"]
+                        new_started = None if is_target else item["started_at"]
                         new_completed = None if is_target else item["completed_at"]
                         new_failure = None if is_target else item["failure_code"]
                         new_outcome = None if is_target else item["outcome_code"]
@@ -602,9 +732,25 @@ class DurableJobService:
                                 failure_code,outcome_code,result_revision,lease_owner,lease_expires_at,idempotency_key)
                                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (result_job_id, item["stage"], result_run_id, item["ordinal"], new_status, new_progress,
-                             new_attempts, new_retry_count, now, None, new_completed, new_failure,
+                             new_attempts, new_retry_count, new_created, new_started, new_completed, new_failure,
                              new_outcome, new_result, None, None, f"{result_job_id}:{item['stage']}:{result_run_id}"),
                         )
+                        if not is_target and item["status"] == "completed":
+                            completion_audits = db.execute(
+                                """SELECT id, progress, code, created_at
+                                   FROM durable_job_audit
+                                   WHERE workspace_key=? AND job_id=? AND stage=? AND event='stage_completed'
+                                   ORDER BY created_at, id""",
+                                (self.store.workspace_key, job_id, item["stage"]),
+                            ).fetchall()
+                            for audit in completion_audits:
+                                self._audit(
+                                    db, self.store.workspace_key, result_job_id, result_run_id,
+                                    item["stage"], "stage_reused",
+                                    f"{self.store.workspace_key}:reused:{result_job_id}:{item['stage']}:{audit['id']}",
+                                    progress=audit["progress"], code=audit["code"],
+                                    created_at=audit["created_at"],
+                                )
                     self._audit(db, self.store.workspace_key, job_id, row["run_id"], requested_stage,
                                 "retry_requested", request_audit_key, code="new_run")
                     self._audit(db, self.store.workspace_key, result_job_id, result_run_id, requested_stage,
@@ -639,18 +785,21 @@ class DurableJobService:
                         (self.store.workspace_key, job_id),
                     ).fetchone()
                     created = True
-                db.execute(
-                    """INSERT INTO durable_job_retry
-                       (workspace_key,request_key,request_fingerprint,prior_job_id,result_job_id,stage,mode,created_at)
-                       VALUES (?,?,?,?,?,?,?,?)""",
-                    (self.store.workspace_key, idempotency_key, request_fingerprint,
-                     job_id, result_job_id, requested_stage, mode, now),
-                )
+                if prior_request is None:
+                    db.execute(
+                        """INSERT INTO durable_job_retry
+                           (workspace_key,request_key,request_fingerprint,prior_job_id,result_job_id,stage,mode,created_at)
+                           VALUES (?,?,?,?,?,?,?,?)""",
+                        (self.store.workspace_key, idempotency_key, request_fingerprint,
+                         job_id, result_job_id, requested_stage, mode, now),
+                    )
                 if mode == "manual_review":
                     publish_row = db.execute(
                         "SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?",
                         (self.store.workspace_key, job_id),
                     ).fetchone()
+            if replay_status is not None:
+                return replay_status, False
             if mode == "manual_review":
                 stages = db.execute("SELECT * FROM durable_job_stage WHERE job_id=? ORDER BY ordinal", (job_id,)).fetchall()
                 return _safe_status(publish_row, stages), False
@@ -663,7 +812,8 @@ class DurableJobService:
             except Exception as exc:
                 self._fail_publication(result_job_id, publish_row["run_id"], requested_stage)
                 raise QueuePublicationError from exc
-            self._telemetry("retry_queued", result_job_id, publish_row["run_id"], requested_stage,
+            self._telemetry("retry_republished" if republish_existing else "retry_queued",
+                            result_job_id, publish_row["run_id"], requested_stage,
                             retry_count=publish_row["retry_count"], outcome=mode,
                             correlation_id=publish_row["correlation_id"])
         return self.status(result_job_id, current), created

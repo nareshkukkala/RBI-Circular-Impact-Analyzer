@@ -72,6 +72,19 @@ context:
 - Added the protected CSRF route `/jobs/{job_id}/retry`, safe lineage in job status, retry telemetry route normalization, and staging recovery instructions.
 - Extended transfer/restore validation and backup manifest ownership coverage for retry requests and linked prior runs; added focused service, route, stale-review, scope, exhaustion, and lineage tests.
 
+## Review Triage Log
+
+- Patched (high): retry-ledger lookup and insert are transactional; exact repeats return the original result, fingerprint/stage mismatches return `idempotency_conflict`, and publication-failed retries republish safely.
+- Patched (medium): workspace-scoped retry audit keys prevent identical request keys in separate workspaces from suppressing audit events.
+- Patched (high): current runtime configuration and reviewed-content revisions are revalidated; changed reviewed revisions block as stale while permitted source/configuration changes create a linked new run.
+- Patched (medium): inherited completed stages retain historical timing and completion audit lineage; old runs expose the linked child run and next action.
+- Patched (high): transfer validation requires existing parent jobs and consistent manual-review/new-run stage and result relationships.
+- Patched (medium): migration upgrade coverage verifies durable jobs survive the retry-schema migration, including the retry ledger.
+- Patched (medium): backup/restore coverage verifies retry lineage, failed prior runs, and retry ledger rows survive recovery.
+- Patched (medium): expired-lease service retries are covered and republish exactly once.
+- Patched (medium): HTTP retry authorization denial is covered with generic 404 behavior and no queue/ledger mutation.
+- Deferred by design: live PostgreSQL, AWS SQS/DLQ replay, and provider execution remain operator-run evidence; offline tests do not claim those integrations.
+
 ## Verification
 
 **Commands:**

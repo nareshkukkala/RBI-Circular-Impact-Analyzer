@@ -149,6 +149,56 @@ class RuntimeTests(unittest.TestCase):
         )
         self.assertEqual(response["status"], 403)
 
+    def test_job_retry_route_denies_entity_scope_without_queue_or_ledger_changes(self):
+        publisher = MemoryQueuePublisher()
+        store = Store(Path(self.directory) / "workspace.sqlite3")
+        source_id, _ = store.save(
+            "https://rbi.org.in/retry-scope", "https://rbi.org.in/retry-scope", "RBI", "text/html",
+            b"<p>Retry scope evidence.</p>",
+        )
+        app = application(
+            store,
+            "ignored",
+            named_accounts=[
+                Account("analyst", "analyst", "safe-password-123"),
+                Account("limited", "analyst", "safe-password-123", frozenset({"bank-b"})),
+            ],
+            logger=configure_logging(),
+            job_publisher=publisher,
+        )
+        analyst = "analyst:safe-password-123"
+        response, page = self.request(app, "/", authorization=analyst)
+        token = re.search(rb'name="token" value="([^"]+)"', page).group(1).decode()
+        body = urlencode({
+            "token": token, "source_id": source_id, "stage": "extraction", "entity": "bank-a",
+            "idempotency_key": "route-retry-scope-job",
+        }).encode()
+        response, payload = self.request(
+            app, "/jobs", authorization=analyst, method="POST", body=body,
+            content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response["status"], 202)
+        job = json.loads(payload)["job"]
+        with store.connect() as db, db:
+            db.execute(
+                "UPDATE durable_job SET status='failed', failure_code='stage_failed', next_action='manual_review' WHERE job_id=?",
+                (job["job_id"],),
+            )
+            db.execute(
+                "UPDATE durable_job_stage SET status='failed', failure_code='stage_failed' WHERE job_id=?",
+                (job["job_id"],),
+            )
+        retry_body = urlencode({"token": token, "idempotency_key": "route-retry-scope-request"}).encode()
+        response, payload = self.request(
+            app, f"/jobs/{job['job_id']}/retry", authorization="limited:safe-password-123",
+            method="POST", body=retry_body, content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response["status"], 404)
+        self.assertEqual(json.loads(payload), {"error": "unavailable"})
+        self.assertEqual(len(publisher.messages), 1)
+        with store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM durable_job_retry").fetchone()[0], 0)
+
     def test_production_config_requires_absolute_paths_and_valid_retention(self):
         values = self.config(RBI_AUDIT_RETENTION_DAYS="9999")
         self.assertEqual(RuntimeConfig.from_env(values).retention_days, 9999)

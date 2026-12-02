@@ -182,6 +182,31 @@ class MigrationTests(unittest.TestCase):
                 db.execute("INSERT INTO workspace_identity VALUES (1, ?)", ("v4-workspace",))
             path.chmod(0o600)
             self.assertEqual(apply_migrations(lambda: sqlite3.connect(path), "sqlite"), CURRENT_SCHEMA_VERSION)
+
+    def test_schema_v7_upgrades_durable_jobs_to_retry_lineage(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "v7.sqlite3"
+            migrations = _dialect_migrations("sqlite")[:7]
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+                for migration in migrations:
+                    for statement in migration.statements:
+                        db.execute(statement)
+                    db.execute("INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (migration.version, migration.name))
+            path.chmod(0o600)
+            store = Store(path)
+            with store.connect() as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(durable_job)").fetchall()}
+                retry_table = db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='durable_job_retry'",
+                ).fetchone()
+            self.assertIn("parent_job_id", columns)
+            self.assertIsNotNone(retry_table)
+            with store.connect() as db:
+                self.assertEqual(
+                    db.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0],
+                    CURRENT_SCHEMA_VERSION,
+                )
             with sqlite3.connect(path) as db:
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 indexes = {row[1] for row in db.execute("PRAGMA index_list('workspace_membership')")}
