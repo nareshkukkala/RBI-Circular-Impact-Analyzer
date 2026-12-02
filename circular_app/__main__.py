@@ -27,6 +27,7 @@ from .identity import IdentityError, utc_timestamp
 from .telemetry import emit, emit_authentication, emit_request, request_id
 from .authorization import AuthorizationDenied, active_workspace_choices, local_context, resolve_context, denial_evidence
 from .jobs import DurableJobService, JobError
+from .delivery import JiraIntegrationError, JiraIntegrationService
 
 
 _DEFAULT_RETENTION = object()
@@ -35,6 +36,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
     "workspace_membership", "membership_audit",
     "durable_job", "durable_job_stage", "durable_job_audit",
+    "jira_integration_revision", "jira_integration_audit",
 })
 
 
@@ -67,7 +69,7 @@ dt{{font-weight:650}}dd{{margin:0 0 10px;overflow-wrap:anywhere}}pre{{font:inher
 <main><h1>{escape(title)}</h1>{body}</main></body></html>""".encode()
 
 
-def register(store, csrf, error="", url="", saved_sources=(), role=None, context=None):
+def register(store, csrf, error="", url="", saved_sources=(), role=None, jira_settings_access=False, context=None):
     entries = store.list(context=context)
     rows = "".join(
         f'<tr><td><a href="/sources/{entry["id"]}">{escape(entry["title"] or "Title unavailable")}</a>'
@@ -107,7 +109,7 @@ def register(store, csrf, error="", url="", saved_sources=(), role=None, context
         )
     return page("Assessment register", f"""
 <p class="muted">Local workspace for registering and inspecting official circulars.</p>
-{workspace.register_link()}
+{workspace.register_link()}{' · <a href="/settings/jira">Jira sandbox settings</a>' if jira_settings_access else ''}
 <section aria-labelledby="import"><h2 id="import">Register a circular</h2>{alert}
 <form action="/sources" method="post">
 <input type="hidden" name="token" value="{csrf}">
@@ -487,6 +489,9 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             return respond("202 Accepted" if created else "200 OK", json.dumps({"job": result, "accepted": created}, separators=(",", ":")).encode(), "application/json; charset=utf-8")
         actor = account.role
         user_role = account.role
+        jira_admin = (account.role == "product" and account.entities is None and
+                      (auth_mode != "oidc" or (membership is not None and membership.role == "product"
+                                               and membership.entities is None)))
         restricted = account.entities is not None or actor == "audit"
         visible_histories = {}
         if restricted:
@@ -575,10 +580,56 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                      request_id=request_marker, timestamp=utc_timestamp())
                 return respond("303 See Other", extra=(("Location", "/settings/memberships"),))
 
+        if path == "/settings/jira":
+            if not jira_admin:
+                return respond("404 Not Found")
+            integration = JiraIntegrationService(store)
+            if method == "GET":
+                try:
+                    return respond("200 OK", page("Jira Sandbox Settings", workspace.jira_settings(
+                        integration.current(context=context), integration.audit_history(context=context), csrf), role=user_role))
+                except AuthorizationDenied:
+                    return respond("404 Not Found")
+            if method == "POST":
+                try:
+                    fields = urlencoded(env, 12000)
+                except ValueError:
+                    return respond("400 Bad Request")
+                if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                    return respond("403 Forbidden")
+                action = fields.get("action", "")
+                try:
+                    if action == "save":
+                        result = integration.save(fields.get("site", ""), fields.get("project_key", ""),
+                                                  fields.get("issue_type", ""), fields.get("secret_reference", ""),
+                                                  context=context, request_id=request_marker)
+                    elif action == "validate":
+                        result = integration.validate(context=context, request_id=request_marker)
+                    elif action == "enable":
+                        result = integration.enable(context=context, request_id=request_marker)
+                    elif action == "disable":
+                        result = integration.disable(context=context, request_id=request_marker)
+                    else:
+                        raise JiraIntegrationError("invalid_request", "The requested Jira settings action is invalid.")
+                except JiraIntegrationError as exc:
+                    emit(logger, "jira.integration", action=action, outcome="failed", failure_code=exc.code,
+                         request_id=request_marker)
+                    try:
+                        body = page("Jira Sandbox Settings", workspace.jira_settings(
+                            integration.current(context=context), integration.audit_history(context=context), csrf, str(exc)), role=user_role)
+                    except AuthorizationDenied:
+                        return respond("404 Not Found")
+                    return respond("422 Unprocessable Entity", body)
+                except AuthorizationDenied:
+                    return respond("404 Not Found")
+                emit(logger, "jira.integration", action=action, outcome="succeeded", integration_revision=result["revision"],
+                     validation_state=result["validation_state"], request_id=request_marker)
+                return respond("303 See Other", extra=(("Location", "/settings/jira"),))
+
         if restricted and path == "/":
             return respond("303 See Other", extra=(("Location", "/assessments"),))
         if method == "GET" and path == "/":
-            return respond("200 OK", register(store, csrf, context=context))
+            return respond("200 OK", register(store, csrf, context=context, role=actor, jira_settings_access=jira_admin))
         if path == "/assessments" and method == "GET":
             try:
                 filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=10))
@@ -588,6 +639,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                                                           actor, csrf, filters,
                                                           records=access_records, catalog=catalog if not restricted else None,
                                                           membership_settings=auth_mode == "oidc" and membership is not None and membership.is_workspace_admin,
+                                                          jira_settings_access=jira_admin,
                                                           context=context), role=user_role))
         if path in {"/catalog", "/catalog/profile", "/catalog/baseline", "/catalog/baseline_pdf", "/pilot"}:
             if restricted:

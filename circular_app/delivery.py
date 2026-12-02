@@ -2,18 +2,19 @@
 import base64
 import csv
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from hashlib import sha256
 from io import StringIO
 import json
 import os
 import re
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
+from contextlib import closing
 
 from .sources import NoRedirect, PublisherHTTPSHandler
-from .secrets import ManagedSecretError, required_value, require_contract
+from .secrets import ManagedSecretError, SECRET_VERSION, required_value, require_contract
 
 
 class DeliveryError(ValueError):
@@ -34,8 +35,11 @@ CSV_FIELDS = {
 MARKER = re.compile(r"rbi-[0-9a-f]{32}")
 ISSUE_KEY = re.compile(r"[A-Z][A-Z0-9_]+-[1-9][0-9]*")
 PROJECT_KEY = re.compile(r"[A-Z][A-Z0-9_]{1,29}")
+PROVIDER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.atlassian\.net")
 CUSTOM_FIELD = re.compile(r"customfield_[0-9]+")
+SECRET_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
+ISSUE_TYPE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}\Z")
 REJECTED_CREATE = {400, 401, 403, 404, 405, 413, 415, 422}
 JIRA_MAPPING_FIELDS = frozenset(CSV_FIELDS)
 
@@ -105,6 +109,95 @@ def workspace_origin(env=None):
         raise DeliveryError("RBI_WORKSPACE_URL must be the HTTPS workspace origin.") from exc
     return value
 
+
+def jira_site(value):
+    """Normalize one HTTPS Atlassian Cloud site without accepting credentials or paths."""
+    if not isinstance(value, str):
+        raise DeliveryError("Jira site must be an HTTPS Atlassian Cloud site.")
+    value = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise DeliveryError("Jira site must be an HTTPS Atlassian Cloud site.") from exc
+    if (parsed.scheme != "https" or not parsed.hostname or not HOST.fullmatch(parsed.hostname)
+            or parsed.username is not None or parsed.password is not None
+            or parsed.path not in {"", "/"} or parsed.query or parsed.fragment
+            or port not in {None, 443}):
+        raise DeliveryError("Jira site must be an HTTPS Atlassian Cloud site.")
+    return "https://" + parsed.hostname.lower()
+
+
+def jira_sandbox_allowlist(env=None):
+    """Read the explicit, environment-owned HTTPS Atlassian sandbox allowlist."""
+    env = os.environ if env is None else env
+    raw = env.get("RBI_JIRA_SANDBOX_ALLOWLIST", "")
+    if isinstance(raw, str) and raw.strip().startswith("["):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise DeliveryError("RBI_JIRA_SANDBOX_ALLOWLIST is invalid.") from exc
+    if isinstance(raw, str):
+        values = [item.strip() for item in raw.split(",") if item.strip()]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        values = list(raw)
+    else:
+        raise DeliveryError("RBI_JIRA_SANDBOX_ALLOWLIST is invalid.")
+    if not values:
+        raise DeliveryError("Jira sandbox allowlist is required.")
+    try:
+        return frozenset(jira_site(value) for value in values)
+    except DeliveryError as exc:
+        raise DeliveryError("RBI_JIRA_SANDBOX_ALLOWLIST is invalid.") from exc
+
+
+def validate_secret_reference(value):
+    if not isinstance(value, str) or not SECRET_REFERENCE.fullmatch(value.strip()):
+        raise DeliveryError("Jira secret reference is invalid.")
+    return value.strip()
+
+
+def _safe_identifier(value, name, pattern=PROJECT_KEY):
+    if not isinstance(value, str) or not pattern.fullmatch(value.strip()):
+        raise DeliveryError(f"Jira {name} is invalid.")
+    return value.strip()
+
+
+def jira_config_from_provider(site, project, issue_type, secret_reference, env=None):
+    """Resolve provider-injected Jira credentials without returning or persisting the secret value."""
+    env = os.environ if env is None else env
+    if env.get("RBI_ENVIRONMENT") in {"staging", "production"}:
+        try:
+            require_contract(env)
+        except ManagedSecretError as exc:
+            raise DeliveryError("Managed Jira secret contract is invalid.") from exc
+    site = jira_site(site)
+    project = _safe_identifier(project, "project key")
+    issue_type = _safe_identifier(issue_type, "issue type", ISSUE_TYPE_REFERENCE)
+    secret_reference = validate_secret_reference(secret_reference)
+    injected_reference = env.get("RBI_JIRA_SECRET_REFERENCE", env.get("RBI_JIRA_SECRET_REF", ""))
+    if not isinstance(injected_reference, str) or injected_reference.strip() != secret_reference:
+        raise DeliveryError("Jira provider secret reference is unavailable.")
+    managed_credentials = env.get("RBI_JIRA_CREDENTIALS_JSON")
+    if not managed_credentials:
+        raise DeliveryError("Managed Jira credentials are unavailable.")
+    try:
+        credentials = json.loads(managed_credentials)
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise DeliveryError("Managed Jira credentials are invalid.") from exc
+    if (not isinstance(credentials, dict) or not isinstance(credentials.get("email"), str)
+            or not isinstance(credentials.get("api_token"), str)):
+        raise DeliveryError("Managed Jira credentials are invalid.")
+    try:
+        version = required_value(env, "RBI_JIRA_CREDENTIAL_VERSION").value.strip()
+    except ManagedSecretError as exc:
+        raise DeliveryError("Managed Jira credential version is unavailable.") from exc
+    if not SECRET_VERSION.fullmatch(version):
+        raise DeliveryError("Managed Jira credential version is invalid.")
+    return JiraConfig(site, credentials["email"], credentials["api_token"], project, issue_type,
+                      credential_version=version)
+
+
 def correlation_marker(workspace, project, story_id):
     material = json.dumps([str(workspace), str(project), str(story_id)], ensure_ascii=True)
     return "rbi-" + sha256(material.encode()).hexdigest()[:32]
@@ -137,8 +230,7 @@ class JiraConfig:
             raise DeliveryError("Valid server-side Jira credentials are required.")
         if self.credential_version is not None and (
                 not isinstance(self.credential_version, str)
-                or not self.credential_version.strip()
-                or any(ord(char) < 32 for char in self.credential_version)):
+                or not SECRET_VERSION.fullmatch(self.credential_version.strip())):
             raise DeliveryError("Jira credential version is invalid.")
         mapping = dict(self.field_mapping)
         if len(mapping) != len(self.field_mapping):
@@ -217,6 +309,22 @@ class JiraOutcome:
     message: str = ""
 
 
+@dataclass(frozen=True)
+class JiraValidationResult:
+    state: str
+    project_id: str | None = None
+    project_key: str | None = None
+    issue_type_id: str | None = None
+    issue_type_name: str | None = None
+    permissions: tuple[tuple[str, bool], ...] = ()
+    credential_version: str | None = None
+    diagnostics: tuple[dict, ...] = ()
+    validated_at: str | None = None
+
+    def as_diagnostics(self):
+        return [dict(item) for item in self.diagnostics]
+
+
 def adf(text):
     paragraphs = []
     for line in text.split("\n"):
@@ -292,6 +400,124 @@ class JiraClient:
                 raise ValueError("Jira response was invalid.")
             return result
 
+    def _read(self, path):
+        """Perform a bounded read-only request and expose only a typed provider result."""
+        try:
+            return self._request(path)
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status in {401, 403}:
+                return None, "unauthorized"
+            if status == 404:
+                return None, "not_found"
+            if 400 <= status < 500:
+                return None, "provider_rejected"
+            return None, "provider_unavailable"
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return None, "malformed_response"
+
+    def validate_target(self):
+        """Validate a Jira target using read-only calls only; never call the issue endpoint."""
+        checks = (
+            ("/rest/api/3/myself", "site"),
+            (f"/rest/api/3/project/{quote(self.config.project, safe='')}", "project"),
+        )
+        project_response = None
+        for endpoint, kind in checks:
+            response = self._read(endpoint)
+            if isinstance(response, tuple):
+                _, code = response
+                diagnostic = {
+                    "code": "target_unavailable" if kind == "site" and code == "provider_unavailable" else
+                            "unauthorized" if code == "unauthorized" else
+                            "project_unavailable" if kind == "project" else "target_unavailable",
+                    "message": "Jira site could not be validated." if kind == "site" else
+                               "The Jira project could not be validated.",
+                }
+                return JiraValidationResult("failed", credential_version=self.config.credential_version,
+                                            diagnostics=(diagnostic,))
+            if kind == "site" and (not isinstance(response.get("accountId"), str)
+                                   or not response.get("accountId")):
+                return JiraValidationResult("failed", credential_version=self.config.credential_version,
+                                            diagnostics=({"code": "malformed_response", "message": "Jira returned an invalid site response."},))
+            if kind == "site":
+                continue
+            project_response = response
+            project_id = response.get("id")
+            project_key = response.get("key")
+            if (not isinstance(project_id, str) or not PROVIDER_ID.fullmatch(project_id)
+                    or not isinstance(project_key, str) or not PROJECT_KEY.fullmatch(project_key)
+                    or project_key != self.config.project):
+                return JiraValidationResult("failed", credential_version=self.config.credential_version,
+                                            diagnostics=({"code": "malformed_response", "message": "Jira returned an invalid project response."},))
+
+        project_id = project_response["id"]
+        project_key = project_response["key"]
+        entries = []
+        for page in range(10):
+            issue_types = self._read(
+                f"/rest/api/3/issue/createmeta/{quote(project_id, safe='')}/issuetypes?startAt={page * 100}&maxResults=100"
+            )
+            if isinstance(issue_types, tuple):
+                _, code = issue_types
+                return JiraValidationResult("failed", project_id=project_id, project_key=project_key,
+                                            credential_version=self.config.credential_version,
+                                            diagnostics=({"code": "issue_type_unavailable" if code == "not_found" else "target_unavailable",
+                                                           "message": "The configured Jira issue type could not be validated."},))
+            page_entries = issue_types.get("issueTypes", issue_types.get("values"))
+            if not isinstance(page_entries, list) or any(not isinstance(item, dict) for item in page_entries):
+                return JiraValidationResult("failed", project_id=project_id, project_key=project_key,
+                                            credential_version=self.config.credential_version,
+                                            diagnostics=({"code": "malformed_response", "message": "Jira returned an invalid issue-type response."},))
+            entries.extend(page_entries)
+            if issue_types.get("isLast") is not False or not page_entries:
+                break
+        requested = self.config.issue_type.casefold()
+        selected = next((item for item in entries if str(item.get("id", "")) == self.config.issue_type
+                         or isinstance(item.get("name"), str) and item["name"].casefold() == requested), None)
+        if (not selected or not isinstance(selected.get("id"), str) or not PROVIDER_ID.fullmatch(selected["id"])
+                or not isinstance(selected.get("name"), str) or not ISSUE_TYPE_REFERENCE.fullmatch(selected["name"].strip())):
+            return JiraValidationResult("failed", project_id=project_id, project_key=project_key,
+                                        credential_version=self.config.credential_version,
+                                        diagnostics=({"code": "issue_type_unavailable", "message": "The configured Jira issue type is unavailable for this project."},))
+        permission_response = self._read(
+            "/rest/api/3/mypermissions?" + urlencode({"projectKey": project_key, "permissions": "CREATE_ISSUES,BROWSE_PROJECTS"})
+        )
+        if isinstance(permission_response, tuple):
+            _, code = permission_response
+            return JiraValidationResult("failed", project_id=project_id, project_key=project_key,
+                                        issue_type_id=selected["id"], issue_type_name=selected["name"],
+                                        credential_version=self.config.credential_version,
+                                        diagnostics=({"code": "permission_check_unavailable" if code == "provider_unavailable" else "unauthorized",
+                                                       "message": "Jira permissions could not be validated."},))
+        permission_values = permission_response.get("permissions")
+        required = ("CREATE_ISSUES", "BROWSE_PROJECTS")
+        if (not isinstance(permission_values, dict)
+                or any(not isinstance(permission_values.get(name), dict)
+                       or not isinstance(permission_values[name].get("havePermission"), bool) for name in required)):
+            return JiraValidationResult("failed", project_id=project_id, project_key=project_key,
+                                        issue_type_id=selected["id"], issue_type_name=selected["name"],
+                                        credential_version=self.config.credential_version,
+                                        diagnostics=({"code": "malformed_response", "message": "Jira returned an invalid permission response."},))
+        permissions = tuple((name, bool(permission_values[name]["havePermission"])) for name in required)
+        missing = [name for name, allowed in permissions if not allowed]
+        if missing:
+            return JiraValidationResult("failed", project_id=project_id, project_key=project_key,
+                                        issue_type_id=selected["id"], issue_type_name=selected["name"],
+                                        permissions=permissions, credential_version=self.config.credential_version,
+                                        diagnostics=({"code": "permission_missing",
+                                                       "message": "Required Jira permissions are missing.",
+                                                       "permissions": missing},))
+        return JiraValidationResult(
+            "valid", project_id=project_id, project_key=project_key,
+            issue_type_id=selected["id"], issue_type_name=selected["name"], permissions=permissions,
+            credential_version=self.config.credential_version,
+            diagnostics=({"code": "validated", "message": "Jira target and required permissions validated.",
+                           "permissions": [name for name, allowed in permissions if allowed]},),
+            validated_at=datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        )
+
     def _created(self, key):
         if isinstance(key, str) and ISSUE_KEY.fullmatch(key) and key.startswith(self.config.project + "-"):
             return JiraOutcome("created", key, f"{self.config.base_url}/browse/{key}")
@@ -331,3 +557,309 @@ class JiraClient:
             return JiraOutcome("uncertain", message="Jira reconciliation could not complete.")
         except (OSError, ValueError):
             return JiraOutcome("uncertain", message="Jira reconciliation could not complete.")
+
+
+class JiraIntegrationError(DeliveryError):
+    """A safe workspace integration operation failure."""
+
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+class JiraIntegrationService:
+    """Workspace-owned immutable Jira sandbox revisions and safe audit history."""
+
+    def __init__(self, store, env=None, client_factory=JiraClient):
+        self.store = store
+        self.env = os.environ if env is None else env
+        self.client_factory = client_factory
+
+    def _admin(self, context):
+        from .authorization import AuthorizationDenied, require_context
+
+        if context is None:
+            raise AuthorizationDenied("context_required")
+        current = require_context(context, self.store, roles={"product"})
+        if current.role != "product" or current.entities is not None:
+            raise AuthorizationDenied("role_denied")
+        return current
+
+    @staticmethod
+    def _actor(context, actor_ref):
+        # Audit attribution is always bound to the authenticated context; callers
+        # cannot rewrite immutable history by supplying a different actor_ref.
+        return context.identity_ref
+
+    @staticmethod
+    def _decode(row):
+        if row is None:
+            return None
+        result = dict(row)
+        try:
+            result["diagnostics"] = json.loads(result.get("diagnostics") or "[]")
+        except (TypeError, ValueError, UnicodeError):
+            result["diagnostics"] = [{"code": "diagnostics_unavailable", "message": "Diagnostics are unavailable."}]
+        result["enabled"] = bool(result.get("enabled"))
+        return result
+
+    def _current_row(self, db):
+        return db.execute(
+            "SELECT * FROM jira_integration_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+            (self.store.workspace_key,),
+        ).fetchone()
+
+    def _insert(self, db, values):
+        columns = ("workspace_key", "revision", "site", "project_key", "project_id", "issue_type",
+                   "issue_type_id", "secret_reference", "credential_version", "validation_state", "enabled",
+                   "validated_at", "diagnostics", "actor_ref")
+        statement = f"INSERT INTO jira_integration_revision ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
+        if getattr(self.store, "dialect", "sqlite") == "postgres":
+            statement += " RETURNING id"
+        cursor = db.execute(statement, values)
+        row_id = cursor.fetchone()[0] if getattr(self.store, "dialect", "sqlite") == "postgres" else cursor.lastrowid
+        if row_id is None:
+            row_id = db.execute(
+                "SELECT id FROM jira_integration_revision WHERE workspace_key = ? AND revision = ?",
+                (values[0], values[1]),
+            ).fetchone()[0]
+        return row_id
+
+    def _audit(self, db, revision_id, action, outcome, code, actor_ref, request_id):
+        db.execute(
+            "INSERT INTO jira_integration_audit (workspace_key, integration_revision_id, action, outcome, code, actor_ref, request_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (self.store.workspace_key, revision_id, action, outcome, code, actor_ref, request_id or "unknown"),
+        )
+
+    def _new_revision(self, db, current, *, site, project_key, project_id, issue_type, issue_type_id,
+                      secret_reference, credential_version, validation_state, enabled, validated_at,
+                      diagnostics, actor_ref, action, outcome, code, request_id):
+        revision = int(current["revision"]) + 1 if current else 1
+        revision_id = self._insert(db, (
+            self.store.workspace_key, revision, site, project_key, project_id, issue_type, issue_type_id,
+            secret_reference, credential_version, validation_state, int(bool(enabled)), validated_at,
+            json.dumps(diagnostics, ensure_ascii=False, sort_keys=True, separators=(",", ":")), actor_ref,
+        ))
+        self._audit(db, revision_id, action, outcome, code, actor_ref, request_id)
+        return revision_id
+
+    def save(self, site, project_key, issue_type, secret_reference, *, context=None, actor_ref=None, request_id=None):
+        current = self._admin(context)
+        try:
+            site = jira_site(site)
+            project_key = _safe_identifier(project_key, "project key")
+            issue_type = _safe_identifier(issue_type, "issue type", ISSUE_TYPE_REFERENCE)
+            secret_reference = validate_secret_reference(secret_reference)
+        except DeliveryError as exc:
+            raise JiraIntegrationError("invalid_configuration", str(exc)) from exc
+        actor_ref = self._actor(current, actor_ref)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current_row = self._current_row(db)
+            revision_id = self._new_revision(
+                db, current_row, site=site, project_key=project_key, project_id=None, issue_type=issue_type,
+                issue_type_id=None, secret_reference=secret_reference, credential_version=None,
+                validation_state="unvalidated", enabled=False, validated_at=None,
+                diagnostics=[{"code": "unvalidated", "message": "Validation is required before enablement."}],
+                actor_ref=actor_ref, action="save", outcome="saved", code="unvalidated", request_id=request_id,
+            )
+            return self._decode(db.execute("SELECT * FROM jira_integration_revision WHERE id = ?", (revision_id,)).fetchone())
+
+    def current(self, *, context=None):
+        self._admin(context)
+        with closing(self.store.connect()) as db:
+            return self._decode(self._current_row(db))
+
+    def audit_history(self, *, context=None, limit=100):
+        self._admin(context)
+        try:
+            limit = max(1, min(int(limit), 200))
+        except (TypeError, ValueError) as exc:
+            raise JiraIntegrationError("invalid_request", "The requested audit history is invalid.") from exc
+        with closing(self.store.connect()) as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id, integration_revision_id, action, outcome, code, actor_ref, request_id, created_at "
+                "FROM jira_integration_audit WHERE workspace_key = ? ORDER BY id DESC LIMIT ?",
+                (self.store.workspace_key, limit),
+            ).fetchall()]
+
+    def validate(self, *, context=None, actor_ref=None, request_id=None):
+        current = self._admin(context)
+        actor_ref = self._actor(current, actor_ref)
+        with closing(self.store.connect()) as db:
+            current_row = self._current_row(db)
+        if current_row is None:
+            raise JiraIntegrationError("not_configured", "Configure a Jira sandbox target before validation.")
+        original_revision = int(current_row["revision"])
+        site = current_row["site"]
+        diagnostics = []
+        try:
+            allowlist = jira_sandbox_allowlist(self.env)
+            if site not in allowlist:
+                result = JiraValidationResult(
+                    "failed", credential_version=current_row["credential_version"],
+                    diagnostics=({"code": "target_not_approved", "message": "The Jira site is not in the approved sandbox allowlist."},),
+                )
+            else:
+                config = jira_config_from_provider(site, current_row["project_key"], current_row["issue_type"],
+                                                   current_row["secret_reference"], self.env)
+                try:
+                    result = self.client_factory(config).validate_target()
+                except (OSError, ValueError, TypeError, UnicodeError) as exc:
+                    result = JiraValidationResult(
+                        "failed", credential_version=current_row["credential_version"],
+                        diagnostics=({
+                            "code": "provider_unavailable",
+                            "message": "The Jira provider could not be reached safely.",
+                        },),
+                    )
+        except DeliveryError as exc:
+            result = JiraValidationResult(
+                "failed", credential_version=current_row["credential_version"],
+                diagnostics=({"code": getattr(exc, "code", "provider_configuration"), "message": str(exc)},),
+            )
+        if not result.diagnostics:
+            diagnostics = [{"code": "validation_failed", "message": "Jira validation failed."}]
+        else:
+            diagnostics = result.as_diagnostics()
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            latest_row = self._current_row(db)
+            if latest_row is None or int(latest_row["revision"]) != original_revision:
+                revision_id = self._new_revision(
+                    db, latest_row, site=latest_row["site"], project_key=latest_row["project_key"],
+                    project_id=latest_row["project_id"], issue_type=latest_row["issue_type"],
+                    issue_type_id=latest_row["issue_type_id"], secret_reference=latest_row["secret_reference"],
+                    credential_version=latest_row["credential_version"], validation_state="failed", enabled=False,
+                    validated_at=None,
+                    diagnostics=[{"code": "stale_validation", "message": "Configuration changed; validate the current revision again."}],
+                    actor_ref=actor_ref, action="failure", outcome="failed", code="stale_validation", request_id=request_id,
+                )
+                return self._decode(db.execute("SELECT * FROM jira_integration_revision WHERE id = ?", (revision_id,)).fetchone())
+            if site not in jira_sandbox_allowlist(self.env):
+                result = JiraValidationResult(
+                    "failed", credential_version=current_row["credential_version"],
+                    diagnostics=({"code": "target_not_approved", "message": "The Jira site is not in the approved sandbox allowlist."},),
+                )
+                diagnostics = result.as_diagnostics()
+            revision_id = self._new_revision(
+                db, latest_row, site=site, project_key=result.project_key or latest_row["project_key"],
+                project_id=result.project_id, issue_type=result.issue_type_name or latest_row["issue_type"],
+                issue_type_id=result.issue_type_id, secret_reference=latest_row["secret_reference"],
+                credential_version=result.credential_version, validation_state=result.state, enabled=False,
+                validated_at=result.validated_at, diagnostics=diagnostics, actor_ref=actor_ref,
+                action="validate", outcome="validated" if result.state == "valid" else "failed",
+                code=diagnostics[0].get("code", "validation_failed"), request_id=request_id,
+            )
+            return self._decode(db.execute("SELECT * FROM jira_integration_revision WHERE id = ?", (revision_id,)).fetchone())
+
+    def enable(self, *, context=None, actor_ref=None, request_id=None):
+        current = self._admin(context)
+        actor_ref = self._actor(current, actor_ref)
+        with closing(self.store.connect()) as db:
+            current_row = self._current_row(db)
+        if current_row is None:
+            raise JiraIntegrationError("not_configured", "Configure a Jira sandbox target before enablement.")
+        checked_revision = int(current_row["revision"])
+        if current_row["validation_state"] != "valid":
+            with closing(self.store.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                latest_row = self._current_row(db)
+                revision_id = self._new_revision(
+                    db, latest_row, site=latest_row["site"], project_key=latest_row["project_key"],
+                    project_id=latest_row["project_id"], issue_type=latest_row["issue_type"],
+                    issue_type_id=latest_row["issue_type_id"], secret_reference=latest_row["secret_reference"],
+                    credential_version=latest_row["credential_version"], validation_state="failed", enabled=False,
+                    validated_at=None,
+                    diagnostics=[{"code": "validation_required", "message": "A successful current Jira validation is required before enablement."}],
+                    actor_ref=actor_ref, action="failure", outcome="failed", code="validation_required", request_id=request_id,
+                )
+            raise JiraIntegrationError("validation_required", "A successful current Jira validation is required before enablement.")
+        try:
+            if current_row["site"] not in jira_sandbox_allowlist(self.env):
+                with closing(self.store.connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    latest_row = self._current_row(db)
+                    self._new_revision(
+                        db, latest_row, site=latest_row["site"], project_key=latest_row["project_key"],
+                        project_id=latest_row["project_id"], issue_type=latest_row["issue_type"],
+                        issue_type_id=latest_row["issue_type_id"], secret_reference=latest_row["secret_reference"],
+                        credential_version=latest_row["credential_version"], validation_state="failed", enabled=False,
+                        validated_at=None,
+                        diagnostics=[{"code": "target_not_approved", "message": "The Jira site is not in the approved sandbox allowlist."}],
+                        actor_ref=actor_ref, action="failure", outcome="failed", code="target_not_approved", request_id=request_id,
+                    )
+                raise JiraIntegrationError("stale_validation", "Jira target approval changed; validate the current configuration again.")
+        except DeliveryError as exc:
+            raise JiraIntegrationError("stale_validation", "Jira target approval is unavailable; validate the current configuration again.") from exc
+        try:
+            config = jira_config_from_provider(current_row["site"], current_row["project_key"], current_row["issue_type"],
+                                               current_row["secret_reference"], self.env)
+        except DeliveryError as exc:
+            with closing(self.store.connect()) as db, db:
+                self._new_revision(
+                    db, current_row, site=current_row["site"], project_key=current_row["project_key"],
+                    project_id=current_row["project_id"], issue_type=current_row["issue_type"],
+                    issue_type_id=current_row["issue_type_id"], secret_reference=current_row["secret_reference"],
+                    credential_version=self.env.get("RBI_JIRA_CREDENTIAL_VERSION"), validation_state="failed",
+                    enabled=False, validated_at=None,
+                    diagnostics=[{"code": "stale_validation", "message": "Jira credentials changed; validate the current configuration again."}],
+                    actor_ref=actor_ref, action="failure", outcome="failed", code="stale_validation", request_id=request_id,
+                )
+            raise JiraIntegrationError("stale_validation", "Jira credentials no longer match the validated version.") from exc
+        if config.credential_version != current_row["credential_version"]:
+            with closing(self.store.connect()) as db, db:
+                self._new_revision(
+                    db, current_row, site=current_row["site"], project_key=current_row["project_key"],
+                    project_id=current_row["project_id"], issue_type=current_row["issue_type"],
+                    issue_type_id=current_row["issue_type_id"], secret_reference=current_row["secret_reference"],
+                    credential_version=config.credential_version, validation_state="failed", enabled=False,
+                    validated_at=None,
+                    diagnostics=[{"code": "stale_validation", "message": "Jira credentials changed; validate the current configuration again."}],
+                    actor_ref=actor_ref, action="failure", outcome="failed", code="stale_validation", request_id=request_id,
+                )
+            raise JiraIntegrationError("stale_validation", "Jira credentials changed; validate the current configuration again.")
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            latest_row = self._current_row(db)
+            if (latest_row is None or int(latest_row["revision"]) != checked_revision
+                    or latest_row["validation_state"] != "valid"):
+                if latest_row is not None:
+                    revision_id = self._new_revision(
+                        db, latest_row, site=latest_row["site"], project_key=latest_row["project_key"],
+                        project_id=latest_row["project_id"], issue_type=latest_row["issue_type"],
+                        issue_type_id=latest_row["issue_type_id"], secret_reference=latest_row["secret_reference"],
+                        credential_version=latest_row["credential_version"], validation_state="failed", enabled=False,
+                        validated_at=None,
+                        diagnostics=[{"code": "stale_validation", "message": "Configuration changed; validate the current revision again."}],
+                        actor_ref=actor_ref, action="failure", outcome="failed", code="stale_validation", request_id=request_id,
+                    )
+                raise JiraIntegrationError("stale_validation", "Configuration changed; validate the current revision again.")
+            revision_id = self._new_revision(
+                db, latest_row, site=latest_row["site"], project_key=latest_row["project_key"],
+                project_id=latest_row["project_id"], issue_type=latest_row["issue_type"],
+                issue_type_id=latest_row["issue_type_id"], secret_reference=latest_row["secret_reference"],
+                credential_version=latest_row["credential_version"], validation_state="valid", enabled=True,
+                validated_at=latest_row["validated_at"], diagnostics=json.loads(latest_row["diagnostics"]),
+                actor_ref=actor_ref, action="enable", outcome="enabled", code="enabled", request_id=request_id,
+            )
+            return self._decode(db.execute("SELECT * FROM jira_integration_revision WHERE id = ?", (revision_id,)).fetchone())
+
+    def disable(self, *, context=None, actor_ref=None, request_id=None):
+        current = self._admin(context)
+        actor_ref = self._actor(current, actor_ref)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            current_row = self._current_row(db)
+            if current_row is None:
+                raise JiraIntegrationError("not_configured", "Configure a Jira sandbox target before disablement.")
+            revision_id = self._new_revision(
+                db, current_row, site=current_row["site"], project_key=current_row["project_key"],
+                project_id=current_row["project_id"], issue_type=current_row["issue_type"],
+                issue_type_id=current_row["issue_type_id"], secret_reference=current_row["secret_reference"],
+                credential_version=current_row["credential_version"], validation_state=current_row["validation_state"],
+                enabled=False, validated_at=current_row["validated_at"], diagnostics=json.loads(current_row["diagnostics"]),
+                actor_ref=actor_ref, action="disable", outcome="disabled", code="disabled", request_id=request_id,
+            )
+            return self._decode(db.execute("SELECT * FROM jira_integration_revision WHERE id = ?", (revision_id,)).fetchone())

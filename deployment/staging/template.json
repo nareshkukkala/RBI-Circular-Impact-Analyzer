@@ -69,6 +69,27 @@
       "AllowedPattern": "^arn:aws:secretsmanager:ap-south-1:[0-9]{12}:secret:staging(?:[/_.+=@-][A-Za-z0-9/_+=.@-]+)?$",
       "NoEcho": true
     },
+    "StagingJiraCredentialsArn": {
+      "Type": "String",
+      "Description": "Existing staging-only Jira sandbox credential secret containing provider-injected JSON credentials.",
+      "AllowedPattern": "^arn:aws:secretsmanager:ap-south-1:[0-9]{12}:secret:staging(?:[/_.+=@-][A-Za-z0-9/_+=.@-]+)?$",
+      "NoEcho": true
+    },
+    "StagingJiraSandboxAllowlist": {
+      "Type": "String",
+      "Description": "Explicit HTTPS Atlassian sandbox site allowlist for Jira settings validation.",
+      "AllowedPattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.atlassian\\.net(?:,https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.atlassian\\.net)*$"
+    },
+    "StagingJiraReference": {
+      "Type": "String",
+      "Description": "Opaque provider secret reference matched by the Jira settings surface.",
+      "AllowedPattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$"
+    },
+    "StagingJiraCredentialVersion": {
+      "Type": "String",
+      "Description": "Provider credential version identifier; values are metadata only.",
+      "AllowedPattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+    },
     "CertificateArn": {
       "Type": "String",
       "Description": "Existing ACM certificate ARN for the staging hostname.",
@@ -173,6 +194,10 @@
         {
           "Assert": {"Fn::Not": [{"Fn::Equals": [{"Ref": "StagingOidcSecretArn"}, ""]}]},
           "AssertDescription": "An existing staging OIDC secret reference is required."
+        },
+        {
+          "Assert": {"Fn::Not": [{"Fn::Equals": [{"Ref": "StagingJiraCredentialsArn"}, ""]}]},
+          "AssertDescription": "An existing staging Jira credential reference is required."
         }
       ]
     }
@@ -321,7 +346,7 @@
     "StagingUserPoolClient": {"Type": "AWS::Cognito::UserPoolClient", "Properties": {"ClientName": "rbi-analyzer-staging-web", "GenerateSecret": false, "UserPoolId": {"Ref": "StagingUserPool"}, "SupportedIdentityProviders": ["COGNITO"]}},
     "StagingLogGroup": {"Type": "AWS::Logs::LogGroup", "DeletionPolicy": "Retain", "Properties": {"LogGroupName": {"Fn::Sub": "/ecs/rbi-analyzer-staging-${AWS::AccountId}"}, "RetentionInDays": 30, "KmsKeyId": {"Fn::GetAtt": ["StagingKey", "Arn"]}}},
     "EcsCluster": {"Type": "AWS::ECS::Cluster", "Properties": {"ClusterName": {"Fn::Sub": "rbi-analyzer-staging-${AWS::AccountId}"}, "ClusterSettings": [{"Name": "containerInsights", "Value": "enabled"}], "Tags": [{"Key": "Environment", "Value": "staging"}]}},
-    "EcsExecutionRole": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole"}]}, "ManagedPolicyArns": ["arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"], "Policies": [{"PolicyName": "staging-secret-references", "PolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"], "Resource": [{"Ref": "StagingAccountsSecretArn"}, {"Ref": "StagingDatabaseSecretArn"}, {"Ref": "StagingOidcSecretArn"}]}, {"Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": {"Fn::GetAtt": ["StagingKey", "Arn"]}}]}}], "Tags": [{"Key": "Environment", "Value": "staging"}]}},
+    "EcsExecutionRole": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole"}]}, "ManagedPolicyArns": ["arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"], "Policies": [{"PolicyName": "staging-secret-references", "PolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"], "Resource": [{"Ref": "StagingAccountsSecretArn"}, {"Ref": "StagingDatabaseSecretArn"}, {"Ref": "StagingOidcSecretArn"}, {"Ref": "StagingJiraCredentialsArn"}]}, {"Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": {"Fn::GetAtt": ["StagingKey", "Arn"]}}]}}], "Tags": [{"Key": "Environment", "Value": "staging"}]}},
     "EcsTaskRole": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"}, "Action": "sts:AssumeRole"}]}, "Policies": [{"PolicyName": "staging-data-and-queue-only", "PolicyDocument": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:ListBucket"], "Resource": [{"Fn::GetAtt": ["StagingBucket", "Arn"]}, {"Fn::Sub": "${StagingBucket.Arn}/*"}]}, {"Effect": "Allow", "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:SendMessage"], "Resource": [{"Fn::GetAtt": ["StagingQueue", "Arn"]}, {"Fn::GetAtt": ["StagingDeadLetterQueue", "Arn"]}]}, {"Effect": "Allow", "Action": ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"], "Resource": {"Fn::GetAtt": ["StagingKey", "Arn"]}}]}}], "Tags": [{"Key": "Environment", "Value": "staging"}]}},
     "WebTaskDefinition": {
       "Type": "AWS::ECS::TaskDefinition",
@@ -333,8 +358,8 @@
           "Name": "web", "Image": {"Ref": "ArtifactImageUri"}, "Essential": true,
           "Command": ["python", "-m", "circular_app.staging_entrypoint", "gunicorn", "--bind", "0.0.0:8000", "--workers", "2", "circular_app.wsgi:app"],
           "PortMappings": [{"ContainerPort": 8000, "Protocol": "tcp"}],
-          "Environment": [{"Name": "RBI_ENVIRONMENT", "Value": {"Ref": "StagingEnvironmentMarker"}}, {"Name": "RBI_SECRET_NAMESPACE", "Value": "staging"}, {"Name": "RBI_SECRET_CONTRACT_VERSION", "Value": "1"}, {"Name": "RBI_SECRET_ROTATION_MODE", "Value": "force-new-deployment"}, {"Name": "RBI_AUTH_MODE", "Value": "oidc"}, {"Name": "RBI_OIDC_ISSUER", "Value": {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${StagingUserPool}"}}, {"Name": "RBI_OIDC_AUDIENCE", "Value": {"Ref": "StagingUserPoolClient"}}, {"Name": "RBI_PROCESS_ROLE", "Value": "web"}, {"Name": "RBI_DATA_DIR", "Value": "/tmp/rbi-staging-data"}, {"Name": "RBI_ARTIFACT_BUCKET", "Value": {"Ref": "StagingBucket"}}, {"Name": "RBI_ARTIFACT_KMS_KEY_ID", "Value": {"Fn::GetAtt": ["StagingKey", "Arn"]}}, {"Name": "RBI_AUDIT_RETENTION_DAYS", "Value": "30"}, {"Name": "RBI_JIRA_ENABLED", "Value": "0"}, {"Name": "RBI_STAGING_ACCOUNT_ID", "Value": {"Ref": "StagingAccountId"}}, {"Name": "RBI_PRODUCTION_ACCOUNT_ID", "Value": {"Ref": "ProductionAccountId"}}, {"Name": "RBI_STAGING_ORIGIN", "Value": {"Ref": "StagingOrigin"}}, {"Name": "RBI_PRODUCTION_ORIGIN", "Value": {"Ref": "ProductionOrigin"}}, {"Name": "RBI_STAGING_DATA_BUCKET", "Value": {"Ref": "StagingBucket"}}, {"Name": "RBI_STAGING_QUEUE_URL", "Value": {"Ref": "StagingQueue"}}, {"Name": "RBI_DATABASE_HOST", "Value": {"Fn::GetAtt": ["StagingDatabase", "Endpoint.Address"]}}],
-          "Secrets": [{"Name": "RBI_STAGING_ACCOUNTS_JSON", "ValueFrom": {"Ref": "StagingAccountsSecretArn"}}, {"Name": "RBI_DATABASE_URL", "ValueFrom": {"Fn::Sub": "${StagingDatabaseSecretArn}:url::"}}, {"Name": "RBI_STAGING_OIDC_SECRET_ARN", "ValueFrom": {"Ref": "StagingOidcSecretArn"}}],
+          "Environment": [{"Name": "RBI_ENVIRONMENT", "Value": {"Ref": "StagingEnvironmentMarker"}}, {"Name": "RBI_SECRET_NAMESPACE", "Value": "staging"}, {"Name": "RBI_SECRET_CONTRACT_VERSION", "Value": "1"}, {"Name": "RBI_SECRET_ROTATION_MODE", "Value": "force-new-deployment"}, {"Name": "RBI_AUTH_MODE", "Value": "oidc"}, {"Name": "RBI_OIDC_ISSUER", "Value": {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${StagingUserPool}"}}, {"Name": "RBI_OIDC_AUDIENCE", "Value": {"Ref": "StagingUserPoolClient"}}, {"Name": "RBI_PROCESS_ROLE", "Value": "web"}, {"Name": "RBI_DATA_DIR", "Value": "/tmp/rbi-staging-data"}, {"Name": "RBI_ARTIFACT_BUCKET", "Value": {"Ref": "StagingBucket"}}, {"Name": "RBI_ARTIFACT_KMS_KEY_ID", "Value": {"Fn::GetAtt": ["StagingKey", "Arn"]}}, {"Name": "RBI_AUDIT_RETENTION_DAYS", "Value": "30"}, {"Name": "RBI_JIRA_ENABLED", "Value": "0"}, {"Name": "RBI_JIRA_SANDBOX_ALLOWLIST", "Value": {"Ref": "StagingJiraSandboxAllowlist"}}, {"Name": "RBI_JIRA_SECRET_REFERENCE", "Value": {"Ref": "StagingJiraReference"}}, {"Name": "RBI_JIRA_CREDENTIAL_VERSION", "Value": {"Ref": "StagingJiraCredentialVersion"}}, {"Name": "RBI_STAGING_ACCOUNT_ID", "Value": {"Ref": "StagingAccountId"}}, {"Name": "RBI_PRODUCTION_ACCOUNT_ID", "Value": {"Ref": "ProductionAccountId"}}, {"Name": "RBI_STAGING_ORIGIN", "Value": {"Ref": "StagingOrigin"}}, {"Name": "RBI_PRODUCTION_ORIGIN", "Value": {"Ref": "ProductionOrigin"}}, {"Name": "RBI_STAGING_DATA_BUCKET", "Value": {"Ref": "StagingBucket"}}, {"Name": "RBI_STAGING_QUEUE_URL", "Value": {"Ref": "StagingQueue"}}, {"Name": "RBI_DATABASE_HOST", "Value": {"Fn::GetAtt": ["StagingDatabase", "Endpoint.Address"]}}],
+          "Secrets": [{"Name": "RBI_STAGING_ACCOUNTS_JSON", "ValueFrom": {"Ref": "StagingAccountsSecretArn"}}, {"Name": "RBI_DATABASE_URL", "ValueFrom": {"Fn::Sub": "${StagingDatabaseSecretArn}:url::"}}, {"Name": "RBI_STAGING_OIDC_SECRET_ARN", "ValueFrom": {"Ref": "StagingOidcSecretArn"}}, {"Name": "RBI_JIRA_CREDENTIALS_JSON", "ValueFrom": {"Ref": "StagingJiraCredentialsArn"}}],
           "LogConfiguration": {"LogDriver": "awslogs", "Options": {"awslogs-group": {"Ref": "StagingLogGroup"}, "awslogs-region": {"Ref": "AWS::Region"}, "awslogs-stream-prefix": "web"}},
           "HealthCheck": {"Command": ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"], "Interval": 30, "Timeout": 5, "Retries": 3, "StartPeriod": 30}
         }]

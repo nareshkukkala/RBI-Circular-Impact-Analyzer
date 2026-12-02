@@ -16,7 +16,7 @@ SAFE_FIELDS = frozenset({
     "validation_state", "blocker_code", "parse_result_id", "job_duration_ms", "stage_duration_ms",
     "measurement_error", "severity", "component", "metric", "observed_value", "threshold",
     "runbook_ref", "alert_key", "page_count", "scan_status", "manual_review", "draft_p50_seconds",
-    "draft_p95_seconds", "retry_rate", "manual_review_rate",
+    "draft_p95_seconds", "retry_rate", "manual_review_rate", "integration_revision", "credential_version",
 })
 
 
@@ -33,7 +33,7 @@ def safe_route(path):
         return "/unmatched"
     if path in {"/", "/logout", "/assessments", "/catalog", "/catalog/profile",
                 "/catalog/baseline", "/catalog/baseline_pdf", "/pilot",
-                "/health/live", "/health/ready", "/jobs"}:
+                "/health/live", "/health/ready", "/jobs", "/settings/jira"}:
         return path
     if re.fullmatch(r"/assessments/[0-9]{1,18}(?:/[a-z_]+)?", path):
         return re.sub(r"/[0-9]{1,18}", "/:id", path, count=1)
@@ -88,6 +88,14 @@ def emit_authentication(logger, request_id_value, identity_ref, outcome, timesta
         request_id=request_id_value,
         timestamp=timestamp,
     )
+
+
+def emit_jira_integration(logger, request_id_value, action, outcome, revision=None,
+                          validation_state=None, failure_code=None, credential_version=None):
+    """Emit bounded integration outcomes without sites, responses, headers, or secrets."""
+    emit(logger, "jira.integration", request_id=request_id_value, action=action, outcome=outcome,
+         integration_revision=revision, validation_state=validation_state,
+         failure_code=failure_code, credential_version=credential_version)
 
 
 def _timestamp(value):

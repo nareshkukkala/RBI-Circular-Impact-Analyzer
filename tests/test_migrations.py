@@ -34,7 +34,7 @@ class MigrationTests(unittest.TestCase):
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 versions = [(row[0], row[1]) for row in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
             self.assertTrue(REQUIRED_TABLES.issubset(tables))
-            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills"), (5, "workspace_memberships_and_audit_history"), (6, "durable_processing_jobs"), (7, "durable_job_request_fingerprints"), (8, "durable_job_retry_lineage"), (9, "evidence_safety_provenance"), (10, "processing_monitoring_alerts")])
+            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills"), (5, "workspace_memberships_and_audit_history"), (6, "durable_processing_jobs"), (7, "durable_job_request_fingerprints"), (8, "durable_job_retry_lineage"), (9, "evidence_safety_provenance"), (10, "processing_monitoring_alerts"), (11, "jira_sandbox_integration_revisions")])
             self.assertTrue(store.schema_ready())
 
     def test_migration_retry_is_idempotent_and_legacy_rows_survive(self):

@@ -5,12 +5,13 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 11
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
     "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit",
     "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry", "processing_alert",
+    "jira_integration_revision", "jira_integration_audit",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -31,6 +32,8 @@ REQUIRED_COLUMNS = {
     "durable_job_audit": {"id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"},
     "durable_job_retry": {"workspace_key", "request_key", "request_fingerprint", "prior_job_id", "result_job_id", "stage", "mode", "created_at"},
     "processing_alert": {"workspace_key", "alert_key", "severity", "component", "metric", "observed_value", "threshold", "runbook_ref", "correlation_id", "first_seen_at", "last_seen_at", "occurrences"},
+    "jira_integration_revision": {"id", "workspace_key", "revision", "site", "project_key", "project_id", "issue_type", "issue_type_id", "secret_reference", "credential_version", "validation_state", "enabled", "validated_at", "diagnostics", "actor_ref", "created_at"},
+    "jira_integration_audit": {"id", "workspace_key", "integration_revision_id", "action", "outcome", "code", "actor_ref", "request_id", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -48,6 +51,8 @@ REQUIRED_INDEXES = {
     "durable_job_audit": {"durable_job_audit_job_idx", "durable_job_audit_idempotency_idx"},
     "durable_job_retry": {"durable_job_retry_request_idx", "durable_job_retry_prior_idx"},
     "processing_alert": {"processing_alert_workspace_idx", "processing_alert_dedupe_idx"},
+    "jira_integration_revision": {"jira_integration_revision_workspace_idx"},
+    "jira_integration_audit": {"jira_integration_audit_workspace_idx"},
 }
 
 
@@ -505,6 +510,75 @@ SQLITE_PROCESSING_MONITORING_MIGRATION = Migration(
 POSTGRES_PROCESSING_MONITORING_MIGRATION = _postgresize(SQLITE_PROCESSING_MONITORING_MIGRATION)
 
 
+SQLITE_JIRA_INTEGRATION_MIGRATION = Migration(
+    11,
+    "jira_sandbox_integration_revisions",
+    (
+        """CREATE TABLE IF NOT EXISTS jira_integration_revision (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK (revision >= 1),
+            site TEXT NOT NULL,
+            project_key TEXT NOT NULL,
+            project_id TEXT,
+            issue_type TEXT NOT NULL,
+            issue_type_id TEXT,
+            secret_reference TEXT NOT NULL,
+            credential_version TEXT,
+            validation_state TEXT NOT NULL CHECK (validation_state IN ('unvalidated', 'valid', 'failed')),
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            validated_at TEXT,
+            diagnostics TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, revision)
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_integration_revision_workspace_idx ON jira_integration_revision(workspace_key, revision)",
+        """CREATE TABLE IF NOT EXISTS jira_integration_audit (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            integration_revision_id INTEGER NOT NULL REFERENCES jira_integration_revision(id),
+            action TEXT NOT NULL CHECK (action IN ('save', 'validate', 'enable', 'disable', 'failure')),
+            outcome TEXT NOT NULL,
+            code TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_integration_audit_workspace_idx ON jira_integration_audit(workspace_key, created_at)",
+        """CREATE TRIGGER IF NOT EXISTS jira_integration_revision_immutable_update
+           BEFORE UPDATE ON jira_integration_revision
+           BEGIN SELECT RAISE(ABORT, 'Jira integration history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_integration_revision_immutable_delete
+           BEFORE DELETE ON jira_integration_revision
+           BEGIN SELECT RAISE(ABORT, 'Jira integration history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_integration_audit_immutable_update
+           BEFORE UPDATE ON jira_integration_audit
+           BEGIN SELECT RAISE(ABORT, 'Jira integration audit is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_integration_audit_immutable_delete
+           BEFORE DELETE ON jira_integration_audit
+           BEGIN SELECT RAISE(ABORT, 'Jira integration audit is immutable'); END""",
+    ),
+)
+
+
+POSTGRES_JIRA_INTEGRATION_MIGRATION = Migration(
+    SQLITE_JIRA_INTEGRATION_MIGRATION.version,
+    SQLITE_JIRA_INTEGRATION_MIGRATION.name,
+    tuple(statement for statement in _postgresize(SQLITE_JIRA_INTEGRATION_MIGRATION).statements
+          if not statement.startswith("CREATE TRIGGER")) + (
+        """CREATE OR REPLACE FUNCTION jira_integration_history_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Jira integration history is immutable'; END; $$""",
+        """CREATE TRIGGER jira_integration_revision_immutable
+           BEFORE UPDATE OR DELETE ON jira_integration_revision
+           FOR EACH ROW EXECUTE FUNCTION jira_integration_history_immutable()""",
+        """CREATE TRIGGER jira_integration_audit_immutable
+           BEFORE UPDATE OR DELETE ON jira_integration_audit
+           FOR EACH ROW EXECUTE FUNCTION jira_integration_history_immutable()""",
+    ),
+)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -603,17 +677,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_PROCESSING_MONITORING_MIGRATION
+        return SQLITE_JIRA_INTEGRATION_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_PROCESSING_MONITORING_MIGRATION
+        return POSTGRES_JIRA_INTEGRATION_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 

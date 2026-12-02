@@ -7,6 +7,8 @@ import unittest
 
 from circular_app.migrations.transfer import export_sqlite, import_snapshot
 from circular_app.artifacts import LocalArtifactStore
+from circular_app.authorization import AuthorizationContext
+from circular_app.delivery import JiraIntegrationService
 from circular_app.memberships import MembershipStore
 from circular_app.pilot import Pilot
 from circular_app.sources import Store
@@ -71,6 +73,19 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             self.assertIsNone(memberships.resolve(membership.identity_ref, membership.issuer))
             membership = memberships.reactivate(membership.id, "oidc:operator", "Restored", "pg-reactivate")
             self.assertEqual(memberships.resolve(membership.identity_ref, membership.issuer).role, "compliance")
+
+            jira_env = {
+                "RBI_JIRA_SANDBOX_ALLOWLIST": "https://sandbox.atlassian.net",
+                "RBI_JIRA_SECRET_REFERENCE": "jira-secret-ref",
+                "RBI_JIRA_CREDENTIALS_JSON": '{"email":"operator@example.test","api_token":"provider-only"}',
+                "RBI_JIRA_CREDENTIAL_VERSION": "credential-v1",
+            }
+            jira_context = AuthorizationContext("local:product", "local", postgres.workspace_key, "product")
+            jira = JiraIntegrationService(postgres, jira_env)
+            saved = jira.save("https://sandbox.atlassian.net", "PROJ", "Story", "jira-secret-ref",
+                              context=jira_context, request_id="pg-jira-save")
+            self.assertEqual(saved["validation_state"], "unvalidated")
+            self.assertEqual(jira.audit_history(context=jira_context)[0]["action"], "save")
 
 
 if __name__ == "__main__":

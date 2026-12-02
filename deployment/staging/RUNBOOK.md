@@ -12,7 +12,7 @@ This runbook describes the controlled staging boundary for the RBI Circular Impa
   ```
 
 - Build the Story 1.2 image and pass its immutable ECR digest as `ArtifactImageUri`. Do not pass a mutable tag.
-- Create staging-only Secrets Manager secrets for JSON accounts, database, and OIDC configuration. The database secret must expose a `url` JSON key for the PostgreSQL adapter. The OIDC secret must contain only staging JSON configuration with `issuer`, `audience`, and a shared durable `revocation_file` path, plus optional `jwks_url`; it must point to the staging Cognito user pool. Pass only their ARNs; never put secret values in this repository or a parameter file. An unused application secret is not injected.
+- Create staging-only Secrets Manager secrets for JSON accounts, database, OIDC configuration, and Jira sandbox credentials. The database secret must expose a `url` JSON key for the PostgreSQL adapter. The OIDC secret must contain only staging JSON configuration with `issuer`, `audience`, and a shared durable `revocation_file` path, plus optional `jwks_url`; it must point to the staging Cognito user pool. The Jira secret must contain only the provider-injected JSON credential object expected by `RBI_JIRA_CREDENTIALS_JSON`. Pass only their ARNs; never put secret values in this repository or a parameter file. Jira remains disabled for dispatch until a later story, but its settings validation receives only the provider-resolved credential contract.
 - Confirm `StagingBucket` is private, versioned, and KMS-encrypted. The task receives it as `RBI_ARTIFACT_BUCKET` and the staging KMS key as `RBI_ARTIFACT_KMS_KEY_ID`; verify object keys remain under the workspace prefix and cross-environment reads are denied.
 - Run retention only from an authorized purge runtime after the customer policy is approved. Supply `RBI_RETENTION_POLICY_JSON` and execute `python3 -m circular_app.retention --sqlite /absolute/path/workspace.sqlite3 --dry-run` for evaluation; after reviewing the content-free summary, use `--confirm-purge` for deletion. The application ECS task role does not receive object-delete permission.
 - Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
@@ -45,6 +45,9 @@ export RBI_PRODUCTION_ORIGIN=https://app.example.test
 export RBI_STAGING_ACCOUNTS_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-accounts
 export RBI_STAGING_DATABASE_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-db
 export RBI_STAGING_OIDC_SECRET_ARN=arn:aws:secretsmanager:ap-south-1:111122223333:secret:staging-synthetic-oidc
+export RBI_JIRA_SANDBOX_ALLOWLIST=https://sandbox.atlassian.net
+export RBI_JIRA_SECRET_REFERENCE=staging-jira
+export RBI_JIRA_CREDENTIAL_VERSION=staging-v1
 export RBI_STAGING_DEPLOY_APPROVAL=approved
 python3 -m deployment.staging.validate
 ```
@@ -69,6 +72,10 @@ aws cloudformation deploy \
     StagingAccountsSecretArn=STAGING_ACCOUNTS_SECRET_ARN \
     StagingDatabaseSecretArn=STAGING_DATABASE_SECRET_ARN \
     StagingOidcSecretArn=STAGING_OIDC_SECRET_ARN \
+    StagingJiraCredentialsArn=STAGING_JIRA_CREDENTIALS_ARN \
+    StagingJiraSandboxAllowlist=https://sandbox.atlassian.net \
+    StagingJiraReference=staging-jira \
+    StagingJiraCredentialVersion=STAGING_JIRA_CREDENTIAL_VERSION \
     CertificateArn=STAGING_CERTIFICATE_ARN \
     StagingHostedZoneId=STAGING_HOSTED_ZONE_ID \
     WorkerCommand=python,-m,circular_app.worker
@@ -90,6 +97,12 @@ curl --fail --silent --show-error "$STAGING_ORIGIN/health/ready"
 For the hosted-identity probe, use a staging Cognito token signed by the configured pool and verify the following without recording the token: a valid token reaches only its active workspace membership and exact entity grants; a pre-created Cognito subject can be added by an authorized workspace administrator in **Workspace Settings**; membership changes are visible on the next request; deactivation and an unassigned identity receive a generic `401`; malformed, expired, wrong-issuer/audience, unsupported-algorithm, and revoked tokens also receive generic `401`; and authentication/membership events contain only safe identity references, outcomes, request IDs, and timestamps. Add the subject or token `jti` to the staging denylist, repeat the request, and confirm denial on the next request. Repeat the same checks with production configuration only after its separate identity and data boundary is approved. Cognito invitations, MFA configuration, shared durable revocation, and live tenant evidence remain operator-owned checks.
 
 Expected probe responses are status `200`; readiness must become `503` with `{"status":"unavailable"}` when the database/schema dependency is unavailable. Confirm HTTP redirects to HTTPS, Gunicorn is not publicly reachable, Jira remains disabled, and logs contain only safe IDs, stages, durations, and outcomes.
+
+## Jira sandbox configuration
+
+Jira sandbox configuration is workspace-scoped and available only to a workspace-wide Product administrator at `/settings/jira`. Provide an HTTPS `*.atlassian.net` site that is present in the explicit `RBI_JIRA_SANDBOX_ALLOWLIST`, the project key, the issue type, and the opaque provider secret reference. The application resolves the matching provider-injected credential and `RBI_JIRA_CREDENTIAL_VERSION` server-side; never enter, print, or copy a Jira token, authorization header, request body, or provider response.
+
+Save creates a disabled immutable revision. Validate only performs bounded read-only calls for site identity, project identity, issue-type availability, and `CREATE_ISSUES`/`BROWSE_PROJECTS` permission evidence. A failed or stale validation cannot be enabled, and no validation path calls `/rest/api/3/issue`. Review the settings status and audit history for the safe code, canonical IDs, credential version, and UTC validation time. Redact any evidence that contains more than these normalized fields.
 
 Run the Story 3.3 isolation evidence before pilot sign-off:
 

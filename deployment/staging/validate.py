@@ -164,6 +164,7 @@ def _validate_execution_secret_policy(resources):
         {"Ref": "StagingAccountsSecretArn"},
         {"Ref": "StagingDatabaseSecretArn"},
         {"Ref": "StagingOidcSecretArn"},
+        {"Ref": "StagingJiraCredentialsArn"},
     ]
     secret_statement = next((statement for statement in statements if "secretsmanager:GetSecretValue" in statement.get("Action", [])), None)
     if (secret_statement is None or secret_statement.get("Effect") != "Allow"
@@ -192,7 +193,8 @@ def validate_manifest(path=TEMPLATE):
     required = {
         "ArtifactImageUri", "StagingDeploymentApproval", "StagingEnvironmentMarker",
         "StagingAccountId", "ProductionAccountId", "StagingOrigin", "ProductionOrigin",
-        "StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn", "CertificateArn",
+        "StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn", "StagingJiraCredentialsArn",
+        "StagingJiraSandboxAllowlist", "StagingJiraReference", "StagingJiraCredentialVersion", "CertificateArn",
         "StagingHostedZoneId", "WorkerCommand",
     }
     missing = sorted(required - parameters.keys())
@@ -202,7 +204,7 @@ def validate_manifest(path=TEMPLATE):
         raise StagingConfigurationError("STAGING_WORKER_COMMAND_DEFAULT_INVALID")
     if any("Default" in parameters[name] for name in required - {"WorkerCommand"}):
         raise StagingConfigurationError("STAGING_MANIFEST_DEFAULTS_UNSAFE")
-    secret_parameters = {"StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn"}
+    secret_parameters = {"StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn", "StagingJiraCredentialsArn"}
     if any(parameters[name].get("NoEcho") is not True for name in secret_parameters):
         raise StagingConfigurationError("STAGING_SECRET_PARAMETER_NOT_PRIVATE")
     if parameters["StagingDeploymentApproval"].get("AllowedValues") != ["approved"]:
@@ -261,6 +263,7 @@ def validate_manifest(path=TEMPLATE):
             ("RBI_STAGING_ACCOUNTS_JSON", {"Ref": "StagingAccountsSecretArn"}),
             ("RBI_DATABASE_URL", {"Fn::Sub": "${StagingDatabaseSecretArn}:url::"}),
             ("RBI_STAGING_OIDC_SECRET_ARN", {"Ref": "StagingOidcSecretArn"}),
+            ("RBI_JIRA_CREDENTIALS_JSON", {"Ref": "StagingJiraCredentialsArn"}),
         ], "STAGING_WEB_SECRET_BINDINGS_INVALID")
         _validate_task_secret_bindings(worker, [
             ("RBI_DATABASE_URL", {"Fn::Sub": "${StagingDatabaseSecretArn}:url::"}),

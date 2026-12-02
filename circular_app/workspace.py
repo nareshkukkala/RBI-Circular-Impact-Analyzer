@@ -106,7 +106,8 @@ def workspace_selector(choices, selected, csrf, error=""):
     )
 
 
-def register(flow, sources, actor, csrf, filters, records=None, catalog=None, membership_settings=False, context=None):
+def register(flow, sources, actor, csrf, filters, records=None, catalog=None, membership_settings=False,
+             jira_settings_access=False, context=None):
     rows = []
     query = filters.get("q", "").casefold().strip()
     state = filters.get("state", "")
@@ -184,6 +185,7 @@ def register(flow, sources, actor, csrf, filters, records=None, catalog=None, me
     metrics = "".join(f"<dt>{escape(label)}</dt><dd>{value}</dd>" for label, value in (flow.scorecard(context=context) if records is None else {"Visible assessments": len(records)}).items())
     settings = ('<p><a href="/catalog">Profiles and baselines</a> · <a href="/pilot">Pilot scorecard</a>'
                 + (' · <a href="/settings/memberships">Workspace Settings</a>' if membership_settings else '')
+                + (' · <a href="/settings/jira">Jira sandbox</a>' if jira_settings_access else '')
                 + '</p>'
                 if records is None else "")
     return (f'<p>Workspace role <strong>{escape(actor)}</strong></p>{settings}'
@@ -253,6 +255,66 @@ def membership_settings(memberships, csrf, error="", audit_events=()):
         '<label>Entity grants<input name="entities" maxlength="3000" placeholder="Leave blank for workspace-wide"></label>'
         '<label>Reason<textarea name="reason" required maxlength="2000" rows="3"></textarea></label>'
         '<button>Update grants</button></form></section>'
+    )
+
+
+def jira_settings(status, audits, csrf, error=""):
+    """Render only normalized Jira metadata, opaque references, and safe diagnostics."""
+    alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
+    if status:
+        diagnostics = status.get("diagnostics") or []
+        diagnostic_rows = "".join(
+            f'<li><code>{escape(str(item.get("code", "unknown")))}</code>: '
+            f'{escape(str(item.get("message", "Unavailable")))}'
+            f'{(" · Permissions: " + escape(", ".join(str(value) for value in item.get("permissions", [])))) if isinstance(item.get("permissions"), list) else ""}</li>'
+            for item in diagnostics if isinstance(item, dict)
+        ) or "<li>No diagnostics recorded.</li>"
+        current = (
+            f'<dl><dt>Site</dt><dd>{escape(status.get("site", ""))}</dd>'
+            f'<dt>Project</dt><dd>{escape(status.get("project_key", ""))} '
+            f'({escape(status.get("project_id") or "not canonicalized")})</dd>'
+            f'<dt>Issue type</dt><dd>{escape(status.get("issue_type", ""))} '
+            f'({escape(status.get("issue_type_id") or "not canonicalized")})</dd>'
+            f'<dt>Secret reference</dt><dd><code>{escape(status.get("secret_reference", ""))}</code></dd>'
+            f'<dt>Credential version</dt><dd>{escape(status.get("credential_version") or "not validated")}</dd>'
+            f'<dt>Validated at</dt><dd>{escape(status.get("validated_at") or "Not validated")}</dd>'
+            f'<dt>State</dt><dd>{escape(status.get("validation_state", "unknown"))} · '
+            f'{"Enabled" if status.get("enabled") else "Disabled"}</dd></dl>'
+            f'<h3>Diagnostics</h3><ul>{diagnostic_rows}</ul>'
+        )
+        controls = (
+            '<form method="post" action="/settings/jira" style="display:inline">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<input type="hidden" name="action" value="validate"><button>Validate current target</button></form> '
+            '<form method="post" action="/settings/jira" style="display:inline">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<input type="hidden" name="action" value="enable"><button>Enable</button></form> '
+            '<form method="post" action="/settings/jira" style="display:inline">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<input type="hidden" name="action" value="disable"><button>Disable</button></form>'
+        )
+    else:
+        current = "<p>No Jira sandbox configuration has been saved.</p>"
+        controls = ""
+    audit_rows = "".join(
+        f'<tr><td>{escape(str(row.get("created_at", "")))}</td><td>{escape(row.get("action", ""))}</td>'
+        f'<td>{escape(row.get("outcome", ""))}</td><td>{escape(row.get("code", ""))}</td>'
+        f'<td>{escape(row.get("actor_ref", ""))}</td></tr>' for row in audits
+    ) or '<tr><td colspan="5">No integration audit events yet.</td></tr>'
+    return (
+        '<p><a href="/assessments">Assessments</a></p>' + alert +
+        '<section><h2>Jira sandbox status</h2>' + current + controls + '</section>'
+        '<section><h2>Save a new target revision</h2>'
+        '<p class="muted">Use an approved HTTPS Atlassian sandbox site and an opaque provider secret reference. Raw credentials are never entered here.</p>'
+        '<form method="post" action="/settings/jira">'
+        f'<input type="hidden" name="token" value="{escape(csrf)}"><input type="hidden" name="action" value="save">'
+        '<label>HTTPS Atlassian site<input name="site" required maxlength="255" placeholder="https://sandbox.atlassian.net"></label>'
+        '<label>Project key<input name="project_key" required maxlength="30"></label>'
+        '<label>Issue type<input name="issue_type" required maxlength="128" placeholder="Story or issue type ID"></label>'
+        '<label>Opaque secret reference<input name="secret_reference" required maxlength="256"></label>'
+        '<button>Save disabled revision</button></form></section>'
+        '<section><h2>Audit history</h2><div class="table"><table><thead><tr><th>Created</th><th>Action</th><th>Outcome</th><th>Code</th><th>Actor</th></tr></thead>'
+        f'<tbody>{audit_rows}</tbody></table></div></section>'
     )
 
 

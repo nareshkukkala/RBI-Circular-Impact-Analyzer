@@ -33,7 +33,7 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertIn("AccountBoundary", self.template["Rules"])
 
     def test_secret_inputs_are_references_without_defaults_or_values(self):
-        secret_names = {"StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn"}
+        secret_names = {"StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn", "StagingJiraCredentialsArn"}
         for name in secret_names:
             parameter = self.parameters[name]
             self.assertTrue(parameter["NoEcho"], name)
@@ -78,6 +78,7 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
         self.assertIn("RBI_DATABASE_URL", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
         self.assertIn("RBI_STAGING_ACCOUNTS_JSON", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
+        self.assertIn("RBI_JIRA_CREDENTIALS_JSON", [secret["Name"] for secret in web["ContainerDefinitions"][0]["Secrets"]])
         for task in (web, worker):
             environment = {item["Name"]: item["Value"] for item in task["ContainerDefinitions"][0]["Environment"]}
             self.assertEqual(environment.get("RBI_AUTH_MODE"), "oidc" if task is web else None)
@@ -90,6 +91,9 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertEqual(web_environment["RBI_OIDC_ISSUER"], {"Fn::Sub": "https://cognito-idp.${AWS::Region}.amazonaws.com/${StagingUserPool}"})
         self.assertEqual(web_environment["RBI_OIDC_AUDIENCE"], {"Ref": "StagingUserPoolClient"})
         self.assertIn("StagingUserPool", json.dumps(web_environment["RBI_OIDC_ISSUER"]))
+        self.assertEqual(web_environment["RBI_JIRA_SANDBOX_ALLOWLIST"], {"Ref": "StagingJiraSandboxAllowlist"})
+        self.assertEqual(web_environment["RBI_JIRA_SECRET_REFERENCE"], {"Ref": "StagingJiraReference"})
+        self.assertEqual(web_environment["RBI_JIRA_CREDENTIAL_VERSION"], {"Ref": "StagingJiraCredentialVersion"})
         self.assertNotIn("RBI_STAGING_ACCOUNTS_JSON", [secret["Name"] for secret in worker["ContainerDefinitions"][0]["Secrets"]])
 
     def test_task_permissions_and_egress_are_staging_scoped(self):
