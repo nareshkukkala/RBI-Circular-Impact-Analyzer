@@ -27,7 +27,7 @@ from .identity import IdentityError, utc_timestamp
 from .telemetry import emit, emit_authentication, emit_request, request_id
 from .authorization import AuthorizationDenied, active_workspace_choices, local_context, resolve_context, denial_evidence
 from .jobs import DurableJobService, JobError
-from .delivery import JiraIntegrationError, JiraIntegrationService
+from .delivery import JiraIntegrationError, JiraIntegrationService, JiraMappingService
 
 
 _DEFAULT_RETENTION = object()
@@ -587,7 +587,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             if method == "GET":
                 try:
                     return respond("200 OK", page("Jira Sandbox Settings", workspace.jira_settings(
-                        integration.current(context=context), integration.audit_history(context=context), csrf), role=user_role))
+                        integration.current(context=context), integration.audit_history(context=context), csrf,
+                        mapping=JiraMappingService(store).current_mapping(context=context)), role=user_role))
                 except AuthorizationDenied:
                     return respond("404 Not Found")
             if method == "POST":
@@ -603,6 +604,13 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         result = integration.save(fields.get("site", ""), fields.get("project_key", ""),
                                                   fields.get("issue_type", ""), fields.get("secret_reference", ""),
                                                   context=context, request_id=request_marker)
+                    elif action == "save_mapping":
+                        try:
+                            mapping = json.loads(fields.get("mapping", "{}"))
+                        except (TypeError, ValueError, UnicodeError) as exc:
+                            raise JiraIntegrationError("invalid_mapping", "The Jira field mapping must be valid JSON.") from exc
+                        result = JiraMappingService(store).save_mapping(
+                            mapping, context=context, request_id=request_marker)
                     elif action == "validate":
                         result = integration.validate(context=context, request_id=request_marker)
                     elif action == "enable":
@@ -616,15 +624,29 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                          request_id=request_marker)
                     try:
                         body = page("Jira Sandbox Settings", workspace.jira_settings(
-                            integration.current(context=context), integration.audit_history(context=context), csrf, str(exc)), role=user_role)
+                            integration.current(context=context), integration.audit_history(context=context), csrf, str(exc),
+                            mapping=JiraMappingService(store).current_mapping(context=context)), role=user_role)
                     except AuthorizationDenied:
                         return respond("404 Not Found")
                     return respond("422 Unprocessable Entity", body)
                 except AuthorizationDenied:
                     return respond("404 Not Found")
-                emit(logger, "jira.integration", action=action, outcome="succeeded", integration_revision=result["revision"],
-                     validation_state=result["validation_state"], request_id=request_marker)
+                emit(logger, "jira.integration", action=action, outcome="succeeded",
+                     integration_revision=result.get("revision") if action != "save_mapping" else None,
+                     mapping_revision=result.get("revision") if action == "save_mapping" else None,
+                     validation_state=result.get("validation_state"), request_id=request_marker)
                 return respond("303 See Other", extra=(("Location", "/settings/jira"),))
+
+        snapshot_match = re.fullmatch(r"/jira-previews/(jprev_[a-f0-9]{32})", path)
+        if method == "GET" and snapshot_match:
+            try:
+                result = JiraMappingService(store).snapshot(snapshot_match[1], context=context)
+            except (AuthorizationDenied, JiraIntegrationError):
+                return respond("404 Not Found")
+            return respond("200 OK", page("Jira mapping snapshot",
+                f'<p>Snapshot <code>{escape(result["snapshot_id"])}</code> · '
+                f'{"stale" if result.get("stale") else "current"}</p>'
+                f'<pre>{escape(json.dumps(result, indent=2, sort_keys=True))}</pre>', role=user_role))
 
         if restricted and path == "/":
             return respond("303 See Other", extra=(("Location", "/assessments"),))
@@ -724,11 +746,39 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         contents = csv_export(active_stories(history[0]["data"]), csv_mapping_from_env()).decode()
                         return respond("200 OK", page("Jira CSV preview",
                             f'<pre>{escape(contents)}</pre><a href="/assessments/{identifier}">Back</a>', role=user_role))
+                    if action == "jira_mapping_preview":
+                        if actor != "product":
+                            raise IntakeError("Only Product can preview and validate the Jira mapping.")
+                        from .delivery import workspace_origin
+                        expected = int(fields.get("revision", 0))
+                        try:
+                            result = workflow.jira_mapping_preview(
+                                identifier, expected, origin=workspace_origin(), context=context,
+                                request_id=request_marker,
+                            )
+                        except JiraIntegrationError as exc:
+                            emit(logger, "jira.mapping_preview", action="preview", outcome="failed",
+                                 failure_code=exc.code, request_id=request_marker)
+                            return respond("422 Unprocessable Entity", page(
+                                "Jira mapping preview", f"<p>{escape(str(exc))}</p>", role=user_role))
+                        emit(logger, "jira.mapping_preview", action="preview", outcome="succeeded",
+                             snapshot_id=result.get("snapshot_id"), mapping_revision=result.get("mapping_revision"),
+                             assessment_revision=result.get("assessment_revision"),
+                             story_count=len(result.get("payload", [])),
+                             diagnostic_count=len(result.get("diagnostics", [])),
+                             eligible=bool(result.get("eligible") and not result.get("stale")),
+                             request_id=request_marker)
+                        return respond("200 OK", page("Jira mapping preview",
+                            f'<p>Snapshot <code>{escape(result["snapshot_id"])}</code> · '
+                             f'{"Eligible for dispatch" if result.get("usable") else "Ineligible or stale"}</p>'
+                            f'<pre>{escape(json.dumps(result, indent=2, sort_keys=True))}</pre>'
+                            f'<a href="/assessments/{identifier}">Back</a>', role=user_role))
                     if action in {"jira_preview", "jira_create", "jira_batch", "jira_reconcile"}:
                         from .delivery import JiraClient, jira_config_from_env, workspace_origin
                         config = jira_config_from_env()
                         if not config:
                             raise IntakeError("Direct Jira is disabled. Use approved CSV export.")
+                        config = JiraMappingService(store).apply_mapping(config, context=context)
                         origin = workspace_origin()
                         if action in {"jira_create", "jira_batch"} and not origin:
                             raise IntakeError("Set the deployed HTTPS workspace origin before creating Jira issues.")

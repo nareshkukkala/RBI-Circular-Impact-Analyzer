@@ -22,6 +22,7 @@ TRANSFER_TABLES = (
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
     "workspace_membership", "membership_audit", "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry", "processing_alert",
     "jira_integration_revision", "jira_integration_audit",
+    "jira_mapping_revision", "jira_preview_snapshot",
 )
 TRANSFER_COLUMNS = {
     "source": ("id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "parse_result_id", "parse_result_digest", "parser_version", "configuration_version", "blocker_code", "imported_at"),
@@ -43,6 +44,8 @@ TRANSFER_COLUMNS = {
     "processing_alert": ("workspace_key", "alert_key", "severity", "component", "metric", "observed_value", "threshold", "runbook_ref", "correlation_id", "first_seen_at", "last_seen_at", "occurrences"),
     "jira_integration_revision": ("id", "workspace_key", "revision", "site", "project_key", "project_id", "issue_type", "issue_type_id", "secret_reference", "credential_version", "validation_state", "enabled", "validated_at", "diagnostics", "actor_ref", "created_at"),
     "jira_integration_audit": ("id", "workspace_key", "integration_revision_id", "action", "outcome", "code", "actor_ref", "request_id", "created_at"),
+    "jira_mapping_revision": ("id", "workspace_key", "revision", "mapping", "required_fields", "source", "actor_ref", "request_id", "created_at"),
+    "jira_preview_snapshot": ("id", "workspace_key", "snapshot_id", "target_revision", "mapping_revision", "assessment", "assessment_revision", "story_pins", "payload", "diagnostics", "eligible", "actor_ref", "request_id", "membership_version", "created_at"),
 }
 DB_COLUMNS = {table: columns[:-1] if table == "artifact" else columns for table, columns in TRANSFER_COLUMNS.items()}
 PRIMARY_KEYS = {
@@ -65,6 +68,8 @@ PRIMARY_KEYS = {
     "processing_alert": ("workspace_key", "alert_key"),
     "jira_integration_revision": ("id",),
     "jira_integration_audit": ("id",),
+    "jira_mapping_revision": ("id",),
+    "jira_preview_snapshot": ("id",),
 }
 MEMBERSHIP_IDENTITY = re.compile(r"oidc:[0-9a-f]{32}\Z")
 MEMBERSHIP_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
@@ -144,6 +149,8 @@ def _backfill_legacy_ownership(tables, workspace_key):
     tables.setdefault("durable_job_retry", [])
     tables.setdefault("jira_integration_revision", [])
     tables.setdefault("jira_integration_audit", [])
+    tables.setdefault("jira_mapping_revision", [])
+    tables.setdefault("jira_preview_snapshot", [])
 
 
 def _validate_jira_tables(tables, workspace_key):
@@ -205,6 +212,101 @@ def _validate_jira_tables(tables, workspace_key):
                 or not _valid_timestamp(decoded["created_at"])):
             raise MigrationError("transfer Jira audit row is invalid")
         audit_ids.add(decoded["id"])
+
+
+def _validate_mapping_preview_tables(tables, workspace_key):
+    safe = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/# -]{0,255}\Z")
+    custom = re.compile(r"customfield_[0-9]+\Z")
+    mapping_fields = frozenset({"id", "title", "description", "acceptance_criteria", "source_url", "gap_id",
+                                "owner", "due_date", "status", "scope", "links"})
+
+    def safe_snapshot_json(value, depth=0):
+        if depth > 12:
+            return False
+        if isinstance(value, dict):
+            return all(
+                isinstance(key, str) and key.casefold() not in {"password", "secret", "token", "authorization",
+                                                                  "provider_response", "prompt", "source_text"}
+                and safe_snapshot_json(item, depth + 1)
+                for key, item in value.items()
+            )
+        if isinstance(value, list):
+            return len(value) <= 1000 and all(safe_snapshot_json(item, depth + 1) for item in value)
+        if isinstance(value, str):
+            return len(value) <= 200000
+        return value is None or isinstance(value, (bool, int, float))
+    sources = {"environment-default", "product"}
+    revisions = {}
+    for row in tables["jira_mapping_revision"]:
+        if not isinstance(row, dict) or tuple(row) != TRANSFER_COLUMNS["jira_mapping_revision"]:
+            raise MigrationError("transfer Jira mapping revision row is invalid")
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["jira_mapping_revision"]}
+        if (not isinstance(decoded["id"], int) or isinstance(decoded["id"], bool) or decoded["id"] <= 0
+                or decoded["workspace_key"] != workspace_key
+                or not isinstance(decoded["revision"], int) or decoded["revision"] < 1
+                or decoded["source"] not in sources
+                or not isinstance(decoded["actor_ref"], str) or not safe.fullmatch(decoded["actor_ref"])
+                or not isinstance(decoded["request_id"], str) or not safe.fullmatch(decoded["request_id"])
+                or not _valid_timestamp(decoded["created_at"])):
+            raise MigrationError("transfer Jira mapping revision is invalid")
+        try:
+            mapping = json.loads(decoded["mapping"])
+            required = json.loads(decoded["required_fields"])
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise MigrationError("transfer Jira mapping JSON is invalid") from exc
+        if (not isinstance(mapping, dict) or len(mapping) > 100
+                or any(not isinstance(field, str) or not custom.fullmatch(field)
+                       or not isinstance(source, str) or source not in mapping_fields
+                       for field, source in mapping.items())
+                or not isinstance(required, list) or any(not isinstance(field, str) or not field or not safe.fullmatch(field) for field in required)):
+            raise MigrationError("transfer Jira mapping values are invalid")
+        if decoded["revision"] in revisions:
+            raise MigrationError("transfer Jira mapping revisions are duplicated")
+        revisions[decoded["revision"]] = decoded
+    snapshots = set()
+    for row in tables["jira_preview_snapshot"]:
+        if not isinstance(row, dict) or tuple(row) != TRANSFER_COLUMNS["jira_preview_snapshot"]:
+            raise MigrationError("transfer Jira preview snapshot row is invalid")
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["jira_preview_snapshot"]}
+        if (not isinstance(decoded["id"], int) or isinstance(decoded["id"], bool) or decoded["id"] <= 0
+                or decoded["workspace_key"] != workspace_key
+                or not isinstance(decoded["snapshot_id"], str) or not re.fullmatch(r"jprev_[a-f0-9]{32}", decoded["snapshot_id"])
+                or decoded["snapshot_id"] in snapshots
+                or not isinstance(decoded["target_revision"], int) or isinstance(decoded["target_revision"], bool) or decoded["target_revision"] < 1
+                or not isinstance(decoded["mapping_revision"], int) or isinstance(decoded["mapping_revision"], bool) or decoded["mapping_revision"] not in revisions
+                or not isinstance(decoded["assessment"], int) or isinstance(decoded["assessment"], bool) or decoded["assessment"] < 1
+                or not isinstance(decoded["assessment_revision"], int) or isinstance(decoded["assessment_revision"], bool) or decoded["assessment_revision"] < 1
+                or not isinstance(decoded["eligible"], int) or isinstance(decoded["eligible"], bool) or decoded["eligible"] not in (0, 1)
+                or not isinstance(decoded["actor_ref"], str) or not safe.fullmatch(decoded["actor_ref"])
+                or not isinstance(decoded["request_id"], str) or not safe.fullmatch(decoded["request_id"])
+                or (decoded["membership_version"] is not None and (not isinstance(decoded["membership_version"], int) or decoded["membership_version"] < 1))
+                or not _valid_timestamp(decoded["created_at"])):
+            raise MigrationError("transfer Jira preview snapshot is invalid")
+        try:
+            story_pins = json.loads(decoded["story_pins"])
+            payload = json.loads(decoded["payload"])
+            diagnostics = json.loads(decoded["diagnostics"])
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise MigrationError("transfer Jira preview JSON is invalid") from exc
+        if (not isinstance(story_pins, list) or any(not isinstance(pin, dict) or set(pin) != {"story_id", "revision", "digest"}
+                                                       or not isinstance(pin["story_id"], str)
+                                                       or not isinstance(pin["revision"], int) or pin["revision"] < 1
+                                                       or not isinstance(pin["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", pin["digest"])
+                                                       for pin in story_pins)
+                or not isinstance(payload, list) or not safe_snapshot_json(payload)
+                or any(not isinstance(item, dict) or set(item) != {"story_id", "marker", "payload"}
+                       or not isinstance(item["story_id"], str)
+                       or not re.fullmatch(r"rbi-[a-f0-9]{32}", item["marker"])
+                       or not isinstance(item["payload"], dict)
+                       for item in payload)
+                or not isinstance(diagnostics, list) or not safe_snapshot_json(diagnostics)
+                or any(not isinstance(item, dict)
+                       or not set(item) <= {"story_id", "field", "code", "message"}
+                       or any(not isinstance(item.get(key), str) or not safe.fullmatch(item[key])
+                              for key in item if key in {"story_id", "field", "code", "message"})
+                       for item in diagnostics)):
+            raise MigrationError("transfer Jira preview content is invalid")
+        snapshots.add(decoded["snapshot_id"])
 
 
 def _membership_text(value, maximum):
@@ -409,7 +511,7 @@ def export_sqlite(source_path, output_path, workspace_key=None):
             raise MigrationError("transfer workspace identity is invalid")
         tables = {}
         workspace_tables = {"source", "catalog_revision", "pilot_observation", "assessment_revision", "artifact",
-                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit"}
+                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot"}
         for table in TRANSFER_TABLES:
             if table == "workspace_identity":
                 rows = [{"singleton": 1, "key": selected_workspace}]
@@ -508,6 +610,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
         _validate_membership_tables(tables, incoming_key)
         _validate_job_tables(tables, incoming_key)
         _validate_jira_tables(tables, incoming_key)
+        _validate_mapping_preview_tables(tables, incoming_key)
         if target_identity and target_identity["key"] != incoming_key:
             populated = any(
                 connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone()
@@ -530,7 +633,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                 decoded = {column: _decode(row[column]) for column in columns}
                 if table in {"source", "catalog_revision", "pilot_observation"} and decoded.get("workspace_key") is None:
                     decoded["workspace_key"] = incoming_key
-                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit"} and decoded.get("workspace_key") != incoming_key:
+                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry", "processing_alert", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot"} and decoded.get("workspace_key") != incoming_key:
                     raise MigrationError("transfer workspace ownership is invalid")
                 if table == "artifact":
                     if object_store is None or not isinstance(decoded["object_bytes"], bytes):
@@ -629,7 +732,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                     if not existing or any(existing[column] != decoded[column] for column in db_columns):
                         raise MigrationError("transfer conflicts with existing data")
         if dialect == "postgres":
-            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job_audit", "jira_integration_revision", "jira_integration_audit"):
+            for table in ("source", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job_audit", "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot"):
                 connection.execute(
                     "SELECT setval(pg_get_serial_sequence(?, 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM " + table,
                     (table,),

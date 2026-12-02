@@ -301,6 +301,19 @@ class Workflow:
                                      client, identity=identity, origin=origin, context=context)
         return results
 
+    def jira_mapping_preview(self, identifier, expected, *, origin="", context=None, request_id=None):
+        """Create a complete, immutable Jira mapping preview for the approved batch."""
+        from .delivery import JiraMappingService
+
+        return JiraMappingService(self.store).preview(
+            identifier, expected, context=context, origin=origin, request_id=request_id,
+        )
+
+    def jira_mapping_snapshot(self, snapshot_id, *, context=None):
+        from .delivery import JiraMappingService
+
+        return JiraMappingService(self.store).snapshot(snapshot_id, context=context)
+
     def jira(self, identifier, expected, actor, action, target, client, identity=None, origin="", context=None):
         from .delivery import correlation_marker
 

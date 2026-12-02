@@ -258,7 +258,7 @@ def membership_settings(memberships, csrf, error="", audit_events=()):
     )
 
 
-def jira_settings(status, audits, csrf, error=""):
+def jira_settings(status, audits, csrf, error="", mapping=None):
     """Render only normalized Jira metadata, opaque references, and safe diagnostics."""
     alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
     if status:
@@ -296,6 +296,13 @@ def jira_settings(status, audits, csrf, error=""):
     else:
         current = "<p>No Jira sandbox configuration has been saved.</p>"
         controls = ""
+    mapping_summary = "<p>No workspace mapping revision has been saved; the configured environment mapping will be captured as the initial revision on preview.</p>"
+    if mapping:
+        mapping_summary = (
+            f'<dl><dt>Mapping revision</dt><dd>{escape(str(mapping.get("revision", "")))}</dd>'
+            f'<dt>Source</dt><dd>{escape(str(mapping.get("source", "")))}</dd>'
+            f'<dt>Fields</dt><dd><code>{escape(json.dumps(mapping.get("mapping", {}), sort_keys=True))}</code></dd></dl>'
+        )
     audit_rows = "".join(
         f'<tr><td>{escape(str(row.get("created_at", "")))}</td><td>{escape(row.get("action", ""))}</td>'
         f'<td>{escape(row.get("outcome", ""))}</td><td>{escape(row.get("code", ""))}</td>'
@@ -304,6 +311,12 @@ def jira_settings(status, audits, csrf, error=""):
     return (
         '<p><a href="/assessments">Assessments</a></p>' + alert +
         '<section><h2>Jira sandbox status</h2>' + current + controls + '</section>'
+        '<section><h2>Workspace field mapping</h2>' + mapping_summary +
+        '<p class="muted">Only custom-field IDs and supported story field names are accepted. Saving creates an immutable revision.</p>'
+        '<form method="post" action="/settings/jira">'
+        f'<input type="hidden" name="token" value="{escape(csrf)}"><input type="hidden" name="action" value="save_mapping">'
+        '<label>Custom field mapping (JSON)<textarea name="mapping" rows="4" maxlength="12000" placeholder="{&quot;customfield_10001&quot;:&quot;owner&quot;}"></textarea></label>'
+        '<button>Save mapping revision</button></form></section>'
         '<section><h2>Save a new target revision</h2>'
         '<p class="muted">Use an approved HTTPS Atlassian sandbox site and an opaque provider secret reference. Raw credentials are never entered here.</p>'
         '<form method="post" action="/settings/jira">'
@@ -422,6 +435,12 @@ def jira_controls(identifier, revision, csrf, attempts):
         + "</li>" for key, row in attempts.items()
     )
     body = f"<section><h2>Jira Cloud handoff</h2><ul>{history}</ul>"
+    body += (
+        '<details><summary>Preview and validate approved batch mapping</summary>'
+        + form(f"/assessments/{identifier}/jira_mapping_preview", csrf,
+               "Preview and validate approved mapping", [], revision)
+        + '</details>'
+    )
     try:
         config = jira_config_from_env()
     except DeliveryError as exc:

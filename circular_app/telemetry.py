@@ -17,6 +17,7 @@ SAFE_FIELDS = frozenset({
     "measurement_error", "severity", "component", "metric", "observed_value", "threshold",
     "runbook_ref", "alert_key", "page_count", "scan_status", "manual_review", "draft_p50_seconds",
     "draft_p95_seconds", "retry_rate", "manual_review_rate", "integration_revision", "credential_version",
+    "mapping_revision", "snapshot_id", "assessment_revision", "story_count", "diagnostic_count", "eligible",
 })
 
 
@@ -43,6 +44,8 @@ def safe_route(path):
         return "/jobs/:id"
     if re.fullmatch(r"/jobs/job_[a-f0-9]{32}/retry", path):
         return "/jobs/:id/retry"
+    if re.fullmatch(r"/jira-previews/jprev_[a-f0-9]{32}", path):
+        return "/jira-previews/:id"
     return "/unmatched"
 
 

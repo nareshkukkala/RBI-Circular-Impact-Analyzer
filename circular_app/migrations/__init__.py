@@ -11,7 +11,7 @@ REQUIRED_TABLES = frozenset({
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
     "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit",
     "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry", "processing_alert",
-    "jira_integration_revision", "jira_integration_audit",
+    "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -34,6 +34,8 @@ REQUIRED_COLUMNS = {
     "processing_alert": {"workspace_key", "alert_key", "severity", "component", "metric", "observed_value", "threshold", "runbook_ref", "correlation_id", "first_seen_at", "last_seen_at", "occurrences"},
     "jira_integration_revision": {"id", "workspace_key", "revision", "site", "project_key", "project_id", "issue_type", "issue_type_id", "secret_reference", "credential_version", "validation_state", "enabled", "validated_at", "diagnostics", "actor_ref", "created_at"},
     "jira_integration_audit": {"id", "workspace_key", "integration_revision_id", "action", "outcome", "code", "actor_ref", "request_id", "created_at"},
+    "jira_mapping_revision": {"id", "workspace_key", "revision", "mapping", "required_fields", "source", "actor_ref", "request_id", "created_at"},
+    "jira_preview_snapshot": {"id", "workspace_key", "snapshot_id", "target_revision", "mapping_revision", "assessment", "assessment_revision", "story_pins", "payload", "diagnostics", "eligible", "actor_ref", "request_id", "membership_version", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -53,6 +55,8 @@ REQUIRED_INDEXES = {
     "processing_alert": {"processing_alert_workspace_idx", "processing_alert_dedupe_idx"},
     "jira_integration_revision": {"jira_integration_revision_workspace_idx"},
     "jira_integration_audit": {"jira_integration_audit_workspace_idx"},
+    "jira_mapping_revision": {"jira_mapping_revision_workspace_idx"},
+    "jira_preview_snapshot": {"jira_preview_snapshot_workspace_idx", "jira_preview_snapshot_key_idx"},
 }
 
 
@@ -558,6 +562,50 @@ SQLITE_JIRA_INTEGRATION_MIGRATION = Migration(
         """CREATE TRIGGER IF NOT EXISTS jira_integration_audit_immutable_delete
            BEFORE DELETE ON jira_integration_audit
            BEGIN SELECT RAISE(ABORT, 'Jira integration audit is immutable'); END""",
+        """CREATE TABLE IF NOT EXISTS jira_mapping_revision (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK (revision >= 1),
+            mapping TEXT NOT NULL,
+            required_fields TEXT NOT NULL,
+            source TEXT NOT NULL CHECK (source IN ('environment-default', 'product')),
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, revision)
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_mapping_revision_workspace_idx ON jira_mapping_revision(workspace_key, revision)",
+        """CREATE TABLE IF NOT EXISTS jira_preview_snapshot (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            snapshot_id TEXT NOT NULL UNIQUE,
+            target_revision INTEGER NOT NULL CHECK (target_revision >= 1),
+            mapping_revision INTEGER NOT NULL CHECK (mapping_revision >= 1),
+            assessment INTEGER NOT NULL CHECK (assessment >= 1),
+            assessment_revision INTEGER NOT NULL CHECK (assessment_revision >= 1),
+            story_pins TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            diagnostics TEXT NOT NULL,
+            eligible INTEGER NOT NULL CHECK (eligible IN (0, 1)),
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            membership_version INTEGER,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_preview_snapshot_workspace_idx ON jira_preview_snapshot(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS jira_preview_snapshot_key_idx ON jira_preview_snapshot(snapshot_id)",
+        """CREATE TRIGGER IF NOT EXISTS jira_mapping_revision_immutable_update
+           BEFORE UPDATE ON jira_mapping_revision
+           BEGIN SELECT RAISE(ABORT, 'Jira mapping history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_mapping_revision_immutable_delete
+           BEFORE DELETE ON jira_mapping_revision
+           BEGIN SELECT RAISE(ABORT, 'Jira mapping history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_preview_snapshot_immutable_update
+           BEFORE UPDATE ON jira_preview_snapshot
+           BEGIN SELECT RAISE(ABORT, 'Jira preview snapshots are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_preview_snapshot_immutable_delete
+           BEFORE DELETE ON jira_preview_snapshot
+           BEGIN SELECT RAISE(ABORT, 'Jira preview snapshots are immutable'); END""",
     ),
 )
 
@@ -575,6 +623,12 @@ POSTGRES_JIRA_INTEGRATION_MIGRATION = Migration(
         """CREATE TRIGGER jira_integration_audit_immutable
            BEFORE UPDATE OR DELETE ON jira_integration_audit
            FOR EACH ROW EXECUTE FUNCTION jira_integration_history_immutable()""",
+        """CREATE TRIGGER jira_mapping_revision_immutable
+           BEFORE UPDATE OR DELETE ON jira_mapping_revision
+           FOR EACH ROW EXECUTE FUNCTION jira_integration_history_immutable()""",
+        """CREATE TRIGGER jira_preview_snapshot_immutable
+           BEFORE UPDATE OR DELETE ON jira_preview_snapshot
+           FOR EACH ROW EXECUTE FUNCTION jira_integration_history_immutable()""",
     ),
 )
 
@@ -587,6 +641,12 @@ def _has_column(connection, dialect, table, column):
     if dialect == "sqlite":
         return column in {row[1] for row in _execute(connection, f'PRAGMA table_info("{table}")').fetchall()}
     return bool(_execute(connection, "SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=%s AND column_name=%s", (table, column)).fetchone())
+
+
+def _has_table(connection, dialect, table):
+    if dialect == "sqlite":
+        return bool(_execute(connection, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
+    return bool(_execute(connection, "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=%s", (table,)).fetchone())
 
 
 def _close(connection):
@@ -699,7 +759,10 @@ def apply_migrations(connect, dialect="sqlite"):
         connection = connect()
         _execute(connection, "BEGIN")
         _execute(connection, "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        preview_schema_missing = not (_has_table(connection, dialect, "jira_mapping_revision")
+                                     and _has_table(connection, dialect, "jira_preview_snapshot"))
         applied = {row[0] for row in _execute(connection, "SELECT version FROM schema_migrations ORDER BY version").fetchall()}
+        preview_schema_backfill = preview_schema_missing and SQLITE_JIRA_INTEGRATION_MIGRATION.version in applied
         for version, name, statements in ((item.version, item.name, item.statements) for item in _dialect_migrations(dialect)):
             if version in applied:
                 continue
@@ -711,6 +774,20 @@ def apply_migrations(connect, dialect="sqlite"):
                         continue
                 _execute(connection, statement)
             _execute(connection, "INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (version, name))
+        # Version 11 was already deployed before mapping previews were added.
+        # Backfill those immutable objects without changing the public schema
+        # version, while fresh databases still receive them from migration 11.
+        if preview_schema_backfill:
+            if _has_table(connection, dialect, "jira_mapping_revision") and not _has_column(connection, dialect, "jira_mapping_revision", "request_id"):
+                _execute(connection, "ALTER TABLE jira_mapping_revision ADD COLUMN request_id TEXT NOT NULL DEFAULT 'unknown'")
+            preview_markers = ("jira_mapping_revision", "jira_preview_snapshot")
+            for statement in _dialect_migration(dialect).statements:
+                if any(marker in statement for marker in preview_markers):
+                    if dialect == "postgres" and statement.startswith("CREATE TRIGGER"):
+                        match = re.match(r"CREATE TRIGGER ([A-Za-z_]+)", statement)
+                        if match and _execute(connection, "SELECT 1 FROM pg_trigger WHERE tgname=%s", (match.group(1),)).fetchone():
+                            continue
+                    _execute(connection, statement)
         _ensure_workspace_ownership(connection, dialect)
         version_now, missing = _schema_status(connection, dialect)
         if version_now != CURRENT_SCHEMA_VERSION or missing:

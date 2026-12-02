@@ -1,11 +1,13 @@
 """CSV export and gated Jira Cloud transport for approved delivery work."""
 import base64
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from hashlib import sha256
+from html.parser import HTMLParser
 from io import StringIO
 import json
+import math
 import os
 import re
 from urllib.error import HTTPError
@@ -41,7 +43,58 @@ CUSTOM_FIELD = re.compile(r"customfield_[0-9]+")
 SECRET_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}\Z")
 ISSUE_TYPE_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}\Z")
 REJECTED_CREATE = {400, 401, 403, 404, 405, 413, 415, 422}
-JIRA_MAPPING_FIELDS = frozenset(CSV_FIELDS)
+JIRA_MAPPING_FIELDS = frozenset(CSV_FIELDS) | {"scope", "links"}
+
+
+class _SafeMarkupParser(HTMLParser):
+    """Convert markup into plain text without retaining executable markup."""
+
+    BLOCK_TAGS = frozenset({"address", "article", "blockquote", "br", "div", "dl", "dt", "dd",
+                            "h1", "h2", "h3", "h4", "h5", "h6", "li", "ol", "p", "pre", "section",
+                            "table", "tr", "ul"})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.casefold() in self.BLOCK_TAGS and self.parts and not self.parts[-1].endswith("\n"):
+            self.parts.append("\n")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag.casefold() in self.BLOCK_TAGS and self.parts and not self.parts[-1].endswith("\n"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def _markup_text(value):
+    raw = cell_text(value)
+    if not re.search(r"<\/?[A-Za-z][^>]*>", raw):
+        return raw
+    parser = _SafeMarkupParser()
+    try:
+        parser.feed(raw)
+        parser.close()
+    except (TypeError, ValueError):
+        # Malformed markup is represented as text after removing tag-shaped
+        # syntax; it must never cross the provider boundary as HTML.
+        return re.sub(r"<[^>]*>", "", raw)
+    return "".join(parser.parts)
+
+
+def safe_text(value):
+    """Normalize a value for CSV/Jira while retaining multiline content safely."""
+    raw = _markup_text(value)
+    visible = re.sub(r"^[\s\ufeff]+", "", raw)
+    if raw.startswith(("\t", "\r", "\n")) or visible.startswith(("=", "+", "-", "@")):
+        return "'" + raw
+    return raw
 
 
 def cell_text(value):
@@ -53,11 +106,7 @@ def cell_text(value):
 
 
 def safe_cell(value):
-    raw = cell_text(value)
-    visible = re.sub(r"^[\s\ufeff]+", "", raw)
-    if raw.startswith(("\t", "\r", "\n")) or visible.startswith(("=", "+", "-", "@")):
-        return "'" + raw
-    return raw
+    return safe_text(value)
 
 
 def csv_export(stories, mapping=None):
@@ -213,6 +262,8 @@ class JiraConfig:
     required_fields: tuple[str, ...] = ("summary", "description", "project", "issuetype", "labels")
     field_mapping: tuple[tuple[str, str], ...] = ()
     credential_version: str | None = field(default=None, repr=False)
+    project_id: str | None = None
+    issue_type_id: str | None = None
 
     def __post_init__(self):
         try:
@@ -232,6 +283,9 @@ class JiraConfig:
                 not isinstance(self.credential_version, str)
                 or not SECRET_VERSION.fullmatch(self.credential_version.strip())):
             raise DeliveryError("Jira credential version is invalid.")
+        for value, label in ((self.project_id, "project ID"), (self.issue_type_id, "issue type ID")):
+            if value is not None and (not isinstance(value, str) or not PROVIDER_ID.fullmatch(value)):
+                raise DeliveryError(f"Jira {label} is invalid.")
         mapping = dict(self.field_mapping)
         if len(mapping) != len(self.field_mapping):
             raise DeliveryError("Jira custom field mappings must use unique field IDs.")
@@ -325,7 +379,23 @@ class JiraValidationResult:
         return [dict(item) for item in self.diagnostics]
 
 
+@dataclass(frozen=True)
+class JiraFieldMetadataResult:
+    """Safe, bounded metadata used to validate configured custom fields."""
+
+    state: str
+    fields: tuple[tuple[str, dict], ...] = ()
+    diagnostics: tuple[dict, ...] = ()
+
+    def as_fields(self):
+        return {field: dict(metadata) for field, metadata in self.fields}
+
+    def as_diagnostics(self):
+        return [dict(item) for item in self.diagnostics]
+
+
 def adf(text):
+    text = safe_text(text)
     paragraphs = []
     for line in text.split("\n"):
         paragraph = {"type": "paragraph"}
@@ -335,25 +405,100 @@ def adf(text):
     return {"type": "doc", "version": 1, "content": paragraphs}
 
 
+def _typed_custom_value(field_id, value, metadata):
+    """Validate one normalized custom-field value against safe provider metadata."""
+    field_type = metadata.get("type", "string")
+    allowed = set(metadata.get("allowed_values") or ())
+    if metadata.get("required") and not value:
+        return None, {"field": field_id, "code": "required_value_missing",
+                      "message": "The required custom field has no value."}
+    if field_type in {"number", "float"}:
+        try:
+            parsed = float(value)
+            if not math.isfinite(parsed):
+                raise ValueError
+            typed = int(parsed) if parsed.is_integer() else parsed
+        except (TypeError, ValueError):
+            return None, {"field": field_id, "code": "invalid_value_type",
+                          "message": "The custom field value is not a valid number."}
+    elif field_type in {"date"}:
+        try:
+            typed = date.fromisoformat(value).isoformat()
+        except (TypeError, ValueError):
+            return None, {"field": field_id, "code": "invalid_value_type",
+                          "message": "The custom field value is not a valid date."}
+    elif field_type in {"array", "list"}:
+        values = [safe_text(item).strip() for item in value.split("\n") if safe_text(item).strip()]
+        item_type = metadata.get("items") or "string"
+        if item_type in {"option", "select", "any"}:
+            if allowed and any(item not in allowed for item in values):
+                return None, {"field": field_id, "code": "invalid_value",
+                              "message": "The custom field value is not an allowed Jira value."}
+            typed = [{"value": item} for item in values]
+        elif item_type in {"string", "text", "textarea"}:
+            typed = values
+        else:
+            return None, {"field": field_id, "code": "unsupported_field_type",
+                          "message": "The configured custom field type is unsupported for preview."}
+    elif field_type in {"option", "select", "any"}:
+        if allowed and value not in allowed:
+            return None, {"field": field_id, "code": "invalid_value",
+                          "message": "The custom field value is not an allowed Jira value."}
+        typed = {"value": value}
+    elif field_type in {"string", "text", "textarea"}:
+        typed = value
+    elif field_type in {"user", "group"}:
+        return None, {"field": field_id, "code": "unsupported_field_type",
+                      "message": "User and group custom fields require provider identities and are not supported for preview."}
+    else:
+        return None, {"field": field_id, "code": "unsupported_field_type",
+                      "message": "The configured custom field type is unsupported for preview."}
+    return typed, None
+
+
 class JiraClient:
     def __init__(self, config, opener=None):
         self.config = config
         self.opener = opener or build_opener(ProxyHandler({}), NoRedirect(), PublisherHTTPSHandler())
 
     def preview(self, story, marker):
+        payload, diagnostics = self.preview_diagnostics(story, marker)
+        blocking = [item for item in diagnostics if item.get("severity", "error") == "error"]
+        if blocking:
+            raise DeliveryError(blocking[0]["message"])
+        return payload
+
+    def preview_diagnostics(self, story, marker, field_metadata=None):
+        """Return a safe payload and typed diagnostics without performing a write."""
+        diagnostics = []
         if not MARKER.fullmatch(marker):
-            raise DeliveryError("A valid Jira correlation marker is required.")
-        title = cell_text(story.get("title")).strip()
-        description = cell_text(story.get("description")).strip()
-        criteria = cell_text(story.get("acceptance_criteria")).strip()
-        if not title or len(title) > 255 or not description or not criteria:
-            raise DeliveryError("Jira preview requires a summary (up to 255 characters), description and acceptance criteria.")
-        description = description + "\n\nAcceptance criteria\n" + criteria
+            return None, [{"field": "marker", "code": "invalid_marker", "message": "A valid Jira correlation marker is required."}]
+        title = safe_text(story.get("title")).strip()
+        description = safe_text(story.get("description")).strip()
+        criteria = safe_text(story.get("acceptance_criteria")).strip()
+        if not title or len(title) > 255:
+            diagnostics.append({"field": "summary", "code": "required_value_missing",
+                                "message": "Jira preview requires a summary (up to 255 characters)."})
+        if not description:
+            diagnostics.append({"field": "description", "code": "required_value_missing",
+                                "message": "Jira preview requires a description."})
+        if not criteria:
+            diagnostics.append({"field": "acceptance_criteria", "code": "required_value_missing",
+                                "message": "Jira preview requires acceptance criteria."})
+        description = description + "\n\nAcceptance criteria\n" + criteria if description and criteria else description
+        scope = safe_text(story.get("scope")).strip()
+        links = []
         for key, heading in (("id", "Story ID"), ("source_url", "Source"), ("gap_id", "Gap"),
                              ("owner", "Owner")):
-            value = cell_text(story.get(key)).strip()
+            value = safe_text(story.get(key)).strip()
             if value:
+                if key in {"source_url", "gap_id"}:
+                    links.append(f"{heading}: {value}")
                 description += f"\n{heading}: {value}"
+        if scope:
+            description += f"\nScope: {scope}"
+        if links:
+            description += "\nLinks\n" + "\n".join(links)
         fields = {
             "project": {"key": self.config.project},
             "issuetype": {"name": self.config.issue_type},
@@ -361,26 +506,94 @@ class JiraClient:
             "description": adf(description),
             "labels": [marker],
         }
-        due_date = cell_text(story.get("due_date")).strip()
+        due_date = safe_text(story.get("due_date")).strip()
         if due_date:
             try:
                 if date.fromisoformat(due_date).isoformat() != due_date:
                     raise ValueError
-            except ValueError as exc:
-                raise DeliveryError("Jira due date must use YYYY-MM-DD.") from exc
-            fields["duedate"] = due_date
+            except ValueError:
+                diagnostics.append({"field": "duedate", "code": "invalid_date", "message": "Jira due date must use YYYY-MM-DD."})
+            else:
+                fields["duedate"] = due_date
         mapping = dict(self.config.field_mapping)
         for jira_field, story_field in mapping.items():
-            value = cell_text(story.get(story_field)).strip()
+            if story_field == "links":
+                value = "\n".join(
+                    safe_text(story.get(key)).strip() for key in ("source_url", "gap_id")
+                    if safe_text(story.get(key)).strip()
+                )
+            else:
+                value = safe_text(story.get(story_field)).strip()
             if value:
                 fields[jira_field] = value
+            elif jira_field in self.config.required_fields:
+                diagnostics.append({"field": jira_field, "code": "required_value_missing",
+                                    "message": f"Jira destination requires values for mapped fields: {jira_field}."})
         if missing := sorted(set(self.config.required_fields) - fields.keys() - mapping.keys()):
-            raise DeliveryError("Jira destination requires unmapped fields: " + ", ".join(missing))
-        if missing_values := sorted(
-                field for field in self.config.required_fields
-                if field in mapping and not fields.get(field)):
-            raise DeliveryError("Jira destination requires values for mapped fields: " + ", ".join(missing_values))
-        return {"fields": fields}
+            diagnostics.extend(
+                {"field": field, "code": "required_mapping_missing",
+                 "message": "Jira destination requires an explicit mapping for this field: " + field}
+                for field in missing
+            )
+        if field_metadata is not None:
+            for jira_field, story_field in mapping.items():
+                if jira_field not in field_metadata:
+                    diagnostics.append({"field": jira_field, "code": "custom_field_unavailable",
+                                        "message": "The configured custom field is unavailable for this Jira issue type."})
+                    continue
+                if jira_field not in fields:
+                    if field_metadata[jira_field].get("required"):
+                        diagnostics.append({"field": jira_field, "code": "required_value_missing",
+                                            "message": "The required custom field has no value."})
+                    continue
+                typed, diagnostic = _typed_custom_value(jira_field, fields[jira_field], field_metadata[jira_field])
+                if diagnostic:
+                    diagnostics.append(diagnostic)
+                else:
+                    fields[jira_field] = typed
+            for jira_field, metadata in field_metadata.items():
+                if metadata.get("required") and jira_field not in fields and jira_field not in mapping:
+                    diagnostics.append({"field": jira_field, "code": "required_mapping_missing",
+                                        "message": "Jira requires a mapping for this required custom field."})
+        return {"fields": fields}, diagnostics
+
+    def create_field_metadata(self):
+        """Read bounded create metadata; this endpoint never creates or searches issues."""
+        if not self.config.project_id or not self.config.issue_type_id:
+            return JiraFieldMetadataResult("failed", diagnostics=(
+                {"code": "metadata_unavailable", "message": "Jira custom-field metadata is unavailable."},))
+        response = self._read(
+            f"/rest/api/3/issue/createmeta/{quote(self.config.project_id, safe='')}/issuetypes/"
+            f"{quote(self.config.issue_type_id, safe='')}"
+        )
+        if isinstance(response, tuple):
+            return JiraFieldMetadataResult("failed", diagnostics=(
+                {"code": "metadata_unavailable", "message": "Jira custom-field metadata is unavailable."},))
+        fields = response.get("fields")
+        if not isinstance(fields, dict):
+            return JiraFieldMetadataResult("failed", diagnostics=(
+                {"code": "metadata_malformed", "message": "Jira returned invalid custom-field metadata."},))
+        safe = {}
+        for field_id, metadata in fields.items():
+            if not CUSTOM_FIELD.fullmatch(str(field_id)) or not isinstance(metadata, dict):
+                continue
+            schema = metadata.get("schema") if isinstance(metadata.get("schema"), dict) else {}
+            raw_allowed_values = metadata.get("allowedValues", [])
+            if raw_allowed_values is None or not isinstance(raw_allowed_values, list) or len(raw_allowed_values) > 100:
+                return JiraFieldMetadataResult("failed", diagnostics=(
+                    {"code": "metadata_malformed", "message": "Jira returned invalid or unbounded custom-field metadata."},))
+            safe[str(field_id)] = {
+                "required": bool(metadata.get("required")),
+                "type": schema.get("type") if isinstance(schema.get("type"), str) else "string",
+                "items": schema.get("items") if isinstance(schema.get("items"), str) else None,
+                "custom": schema.get("custom") if isinstance(schema.get("custom"), str) else None,
+                "allowed_values": [
+                    safe_text(item.get("value") or item.get("name"))
+                    for item in raw_allowed_values
+                    if isinstance(item, dict) and (item.get("value") is not None or item.get("name") is not None)
+                ][:100],
+            }
+        return JiraFieldMetadataResult("valid", tuple(sorted(safe.items())), ())
 
     def _request(self, path, payload=None):
         credentials = f"{self.config.email}:{self.config.api_token}".encode()
@@ -863,3 +1076,309 @@ class JiraIntegrationService:
                 actor_ref=actor_ref, action="disable", outcome="disabled", code="disabled", request_id=request_id,
             )
             return self._decode(db.execute("SELECT * FROM jira_integration_revision WHERE id = ?", (revision_id,)).fetchone())
+
+
+def _mapping_value(value):
+    if not isinstance(value, dict) or any(
+        not isinstance(field, str) or not CUSTOM_FIELD.fullmatch(field)
+        or not isinstance(source, str) or source not in JIRA_MAPPING_FIELDS
+        for field, source in value.items()
+    ) or len(value) > 100:
+        raise DeliveryError("Jira field mapping is invalid.")
+    return {field: value[field] for field in sorted(value)}
+
+
+def _required_fields(env):
+    raw = env.get("RBI_JIRA_REQUIRED_FIELDS", "")
+    extras = tuple(dict.fromkeys(item.strip() for item in raw.split(",") if item.strip())) if raw else ()
+    if any(not isinstance(item, str) or not item for item in extras):
+        raise DeliveryError("Jira required fields are invalid.")
+    return tuple(dict.fromkeys(("summary", "description", "project", "issuetype", "labels", *extras)))
+
+
+class JiraMappingService:
+    """Workspace-scoped, immutable Jira mapping revisions and pure batch previews."""
+
+    def __init__(self, store, env=None, client_factory=JiraClient):
+        self.store = store
+        self.env = os.environ if env is None else env
+        self.client_factory = client_factory
+
+    def _product(self, context, entity=None, revision=None):
+        from .authorization import AuthorizationDenied, require_context
+
+        current = require_context(context, self.store, entity=entity, revision=revision, roles={"product"})
+        if current.role != "product" or current.entities is not None:
+            raise AuthorizationDenied("role_denied")
+        return current
+
+    def _reader(self, context):
+        from .authorization import AuthorizationDenied, require_context
+
+        current = require_context(context, self.store, roles={"product", "audit"})
+        if current.role not in {"product", "audit"} or current.entities is not None:
+            raise AuthorizationDenied("role_denied")
+        return current
+
+    @staticmethod
+    def _decode_mapping(row):
+        if row is None:
+            return None
+        result = dict(row)
+        try:
+            result["mapping"] = json.loads(result.get("mapping") or "{}")
+            result["required_fields"] = json.loads(result.get("required_fields") or "[]")
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise JiraIntegrationError("corrupt_evidence", "The Jira mapping evidence is unavailable.") from exc
+        if (not isinstance(result["mapping"], dict) or not isinstance(result["required_fields"], list)
+                or any(not isinstance(field, str) for field in result["required_fields"])):
+            raise JiraIntegrationError("corrupt_evidence", "The Jira mapping evidence is unavailable.")
+        return result
+
+    @staticmethod
+    def _decode_snapshot(row):
+        if row is None:
+            return None
+        result = dict(row)
+        for field_name, default in (("story_pins", []), ("payload", []), ("diagnostics", [])):
+            try:
+                result[field_name] = json.loads(result.get(field_name) or json.dumps(default))
+            except (TypeError, ValueError, UnicodeError) as exc:
+                raise JiraIntegrationError("corrupt_evidence", "The Jira preview evidence is unavailable.") from exc
+        if (not isinstance(result["story_pins"], list) or not isinstance(result["payload"], list)
+                or not isinstance(result["diagnostics"], list)):
+            raise JiraIntegrationError("corrupt_evidence", "The Jira preview evidence is unavailable.")
+        result["eligible"] = bool(result.get("eligible"))
+        return result
+
+    def _mapping_row(self, db):
+        return db.execute(
+            "SELECT * FROM jira_mapping_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+            (self.store.workspace_key,),
+        ).fetchone()
+
+    def _target_row(self, db):
+        return db.execute(
+            "SELECT * FROM jira_integration_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+            (self.store.workspace_key,),
+        ).fetchone()
+
+    def _insert_mapping(self, db, mapping, required, actor_ref, source, request_id=None):
+        current = self._mapping_row(db)
+        revision = int(current["revision"]) + 1 if current else 1
+        values = (self.store.workspace_key, revision,
+                  json.dumps(mapping, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                  json.dumps(required, ensure_ascii=False, separators=(",", ":")), source, actor_ref,
+                  request_id or "unknown")
+        statement = (
+            "INSERT INTO jira_mapping_revision (workspace_key, revision, mapping, required_fields, source, actor_ref, request_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        if getattr(self.store, "dialect", "sqlite") == "postgres":
+            statement += " RETURNING id"
+        cursor = db.execute(statement, values)
+        row_id = cursor.fetchone()[0] if getattr(self.store, "dialect", "sqlite") == "postgres" else cursor.lastrowid
+        return row_id or db.execute(
+            "SELECT id FROM jira_mapping_revision WHERE workspace_key = ? AND revision = ?",
+            (self.store.workspace_key, revision),
+        ).fetchone()[0]
+
+    def current_mapping(self, *, context=None):
+        self._reader(context)
+        with closing(self.store.connect()) as db:
+            return self._decode_mapping(self._mapping_row(db))
+
+    def apply_mapping(self, config, *, context=None):
+        """Apply the current workspace mapping to an existing Product handoff config."""
+        from .authorization import AuthorizationDenied
+
+        try:
+            mapping = self.current_mapping(context=context)
+        except AuthorizationDenied:
+            # Entity-scoped Product handoffs retain the legacy environment mapping;
+            # workspace mappings are deliberately workspace-wide only.
+            return config
+        if mapping is None:
+            return config
+        return replace(config, required_fields=tuple(mapping["required_fields"]),
+                       field_mapping=tuple(mapping["mapping"].items()))
+
+    def save_mapping(self, mapping, *, context=None, request_id=None):
+        current = self._product(context)
+        try:
+            mapping = _mapping_value(mapping)
+            required = _required_fields(self.env)
+        except DeliveryError as exc:
+            raise JiraIntegrationError("invalid_mapping", str(exc)) from exc
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row_id = self._insert_mapping(db, mapping, required, current.identity_ref, "product",
+                                           request_id or current.request_id)
+            return self._decode_mapping(db.execute(
+                "SELECT * FROM jira_mapping_revision WHERE id = ?", (row_id,)).fetchone())
+
+    def _initial_mapping(self, db, actor_ref):
+        row = self._mapping_row(db)
+        if row is not None:
+            return self._decode_mapping(row)
+        raw = self.env.get("RBI_JIRA_FIELD_MAPPING", "")
+        mapping = {}
+        if raw:
+            try:
+                mapping = _mapping_value(json.loads(raw))
+            except (TypeError, ValueError, UnicodeError, DeliveryError) as exc:
+                raise JiraIntegrationError("invalid_mapping", "The configured Jira field mapping is invalid.") from exc
+        required = _required_fields(self.env)
+        row_id = self._insert_mapping(db, mapping, required, actor_ref, "environment-default", "environment-default")
+        return self._decode_mapping(db.execute(
+            "SELECT * FROM jira_mapping_revision WHERE id = ?", (row_id,)).fetchone())
+
+    def _config(self, target, mapping):
+        try:
+            config = jira_config_from_provider(target["site"], target["project_key"], target["issue_type"],
+                                               target["secret_reference"], self.env)
+            return JiraConfig(
+                config.base_url, config.email, config.api_token, config.project, config.issue_type,
+                required_fields=tuple(mapping["required_fields"]),
+                field_mapping=tuple(mapping["mapping"].items()),
+                credential_version=config.credential_version,
+                project_id=target["project_id"], issue_type_id=target["issue_type_id"],
+            )
+        except DeliveryError as exc:
+            raise JiraIntegrationError("target_unavailable", "The current Jira target is unavailable for preview.") from exc
+
+    @staticmethod
+    def _story_digest(story):
+        safe = {key: story.get(key) for key in sorted(story) if key not in {"source_text", "prompt", "provider_response"}}
+        return sha256(json.dumps(safe, ensure_ascii=True, sort_keys=True, default=str, separators=(",", ":")).encode()).hexdigest()
+
+    def _assessment(self, identifier, expected, context):
+        from .workflow import active_stories, decode
+        current = self._product(context, revision=expected)
+        with closing(self.store.connect()) as db:
+            row = db.execute(
+                "SELECT * FROM assessment_revision WHERE workspace_key = ? AND assessment = ? ORDER BY revision DESC LIMIT 1",
+                (self.store.workspace_key, identifier),
+            ).fetchone()
+        if row is None or int(row["revision"]) != expected:
+            raise JiraIntegrationError("stale_input", "The assessment changed; request a new preview.")
+        record = decode(row)
+        data = record["data"]
+        if not data.get("compliance") or not data.get("product_approval"):
+            raise JiraIntegrationError("approval_required", "Current Compliance and Product approvals are required for preview.")
+        return current, record, data, active_stories(data)
+
+    def preview(self, identifier, expected, *, context=None, origin="", request_id=None):
+        from .workflow import linked_gap_ids
+
+        current, record, data, stories = self._assessment(identifier, expected, context)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            target = self._target_row(db)
+            if target is None or not bool(target["enabled"]) or target["validation_state"] != "valid":
+                raise JiraIntegrationError("target_unavailable", "An enabled current Jira target is required for preview.")
+            mapping = self._initial_mapping(db, current.identity_ref)
+        config = self._config(target, mapping)
+        client = self.client_factory(config)
+        field_metadata = {}
+        mapping_values = mapping["mapping"]
+        if mapping_values:
+            metadata_result = client.create_field_metadata()
+            if metadata_result.state != "valid":
+                metadata_diagnostics = metadata_result.as_diagnostics()
+            else:
+                metadata_diagnostics = []
+                field_metadata = metadata_result.as_fields()
+        else:
+            metadata_diagnostics = []
+        payload = []
+        diagnostics = []
+        pins = []
+        for story in stories:
+            story_id = str(story["id"])
+            story_identity = f"{identifier}-{story_id}"
+            prepared = {**story, "id": story_identity}
+            if origin:
+                prepared["source_url"] = origin.rstrip("/") + str(story.get("source_url") or "")
+                gap_ids = linked_gap_ids(story) if story.get("gap_id") is not None or story.get("linked_gaps") else []
+                prepared["gap_id"] = "\n".join(
+                    f"{origin.rstrip('/')}/assessments/{identifier}?revision={record['revision']}#gap-{gap_id}"
+                    for gap_id in gap_ids
+                )
+            marker = correlation_marker(self.store.workspace_key, "/".join((target["site"], target["project_key"])), story_identity)
+            story_payload, story_diagnostics = client.preview_diagnostics(prepared, marker, field_metadata)
+            if metadata_diagnostics:
+                story_diagnostics = story_diagnostics + [dict(item) for item in metadata_diagnostics]
+            payload.append({"story_id": story_id, "marker": marker, "payload": story_payload})
+            diagnostics.extend({"story_id": story_id, **item} for item in story_diagnostics)
+            pins.append({"story_id": story_id, "revision": record["revision"], "digest": self._story_digest(story)})
+        eligible = bool(stories) and not diagnostics
+        snapshot_material = {
+            "workspace": self.store.workspace_key, "target": target["revision"], "mapping": mapping["revision"],
+            "assessment": identifier, "assessment_revision": record["revision"], "pins": pins,
+            "request": request_id or "unknown",
+        }
+        snapshot_id = "jprev_" + sha256(json.dumps(snapshot_material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:32]
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT id FROM jira_preview_snapshot WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
+            if row is None:
+                db.execute(
+                    "INSERT INTO jira_preview_snapshot (workspace_key, snapshot_id, target_revision, mapping_revision, "
+                    "assessment, assessment_revision, story_pins, payload, diagnostics, eligible, actor_ref, request_id, membership_version) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (self.store.workspace_key, snapshot_id, target["revision"], mapping["revision"], identifier,
+                     record["revision"], json.dumps(pins, separators=(",", ":")),
+                     json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                     json.dumps(diagnostics, ensure_ascii=False, separators=(",", ":")), int(eligible),
+                     current.identity_ref, request_id or current.request_id or "unknown", current.membership_version),
+                )
+            stored = db.execute("SELECT * FROM jira_preview_snapshot WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
+        return self._snapshot_with_staleness(self._decode_snapshot(stored), current)
+
+    def _snapshot_with_staleness(self, result, context):
+        if result is None:
+            return None
+        stale = []
+        with closing(self.store.connect()) as db:
+            target = self._target_row(db)
+            mapping = self._mapping_row(db)
+            assessment = db.execute(
+                "SELECT * FROM assessment_revision WHERE workspace_key = ? AND assessment = ? ORDER BY revision DESC LIMIT 1",
+                (self.store.workspace_key, result["assessment"]),
+            ).fetchone()
+        if target is None or not bool(target["enabled"]) or target["validation_state"] != "valid" or int(target["revision"]) != result["target_revision"]:
+            stale.append("target_changed")
+        if mapping is None or int(mapping["revision"]) != result["mapping_revision"]:
+            stale.append("mapping_changed")
+        if assessment is None or int(assessment["revision"]) != result["assessment_revision"]:
+            stale.append("assessment_changed")
+        if assessment is not None:
+            from .workflow import active_stories
+            data = json.loads(assessment["payload"])
+            current_pins = {str(story["id"]): self._story_digest(story) for story in active_stories(data)}
+            saved_pins = {str(item["story_id"]): item["digest"] for item in result["story_pins"]}
+            if current_pins != saved_pins:
+                stale.append("story_changed")
+            if not data.get("compliance") or not data.get("product_approval"):
+                stale.append("approval_changed")
+        if getattr(context, "membership_version", None) is not None and context.membership_version != result.get("membership_version"):
+            stale.append("access_changed")
+        result["stale"] = bool(stale)
+        result["stale_codes"] = list(dict.fromkeys(stale))
+        result["usable"] = bool(result["eligible"] and not result["stale"])
+        return result
+
+    def snapshot(self, snapshot_id, *, context=None):
+        current = self._reader(context)
+        if not isinstance(snapshot_id, str) or not re.fullmatch(r"jprev_[a-f0-9]{32}", snapshot_id):
+            raise JiraIntegrationError("not_found", "The requested preview snapshot is unavailable.")
+        with closing(self.store.connect()) as db:
+            row = db.execute(
+                "SELECT * FROM jira_preview_snapshot WHERE workspace_key = ? AND snapshot_id = ?",
+                (self.store.workspace_key, snapshot_id),
+            ).fetchone()
+        if row is None:
+            raise JiraIntegrationError("not_found", "The requested preview snapshot is unavailable.")
+        return self._snapshot_with_staleness(self._decode_snapshot(row), current)
