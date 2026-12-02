@@ -14,6 +14,7 @@ from circular_app.memberships import MembershipStore
 from circular_app.pilot import Pilot
 from circular_app.sources import Store
 from circular_app.security_acceptance import SecurityAcceptanceService
+from circular_app.recovery_performance import RecoveryPerformanceService
 from circular_app.workflow import Workflow
 from circular_app.database import PostgresStore
 
@@ -106,6 +107,30 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                     sqlite_store, Account("security", "compliance", ""),
                 ), results=security_results,
             )
+            recovery = {
+                "workspace_key": sqlite_store.workspace_key, "backup_id": "pg-backup",
+                "evidence_source": "deterministic_local", "status": "succeeded", "failure_injection": "passed",
+                "rpo_seconds": 120, "rto_seconds": 240, "integrity": True,
+                "readiness_status": "ready", "readiness_code": "service_ready",
+                "operator_action": "quarterly_restore_drill", "owner": "operations-owner",
+                "remediation": "Rerun the recovery drill if a target is missed.",
+                "correlation_id": "pg-recovery", "measured_at": "2026-12-02T00:00:00Z",
+            }
+            performance = {
+                "workspace_key": sqlite_store.workspace_key, "evidence_source": "deterministic_local",
+                "draft_time": {"p50_seconds": 120, "p95_seconds": 240, "cohort_size": 2},
+                "queue_delay": {"p50_ms": 100, "p95_ms": 200, "sample_size": 2},
+                "errors": {"numerator": 0, "denominator": 2}, "retries": {"numerator": 0, "denominator": 2},
+                "manual_review": {"numerator": 1, "denominator": 2},
+                "scan_status": {"text": 2, "scan": 0, "other": 0},
+                "correlation_id": "pg-performance", "owner": "operations-owner",
+                "remediation": "Collect another representative cohort.", "measured_at": "2026-12-02T00:00:00Z",
+            }
+            RecoveryPerformanceService(sqlite_store).run(
+                recovery, performance, context=local_context(
+                    sqlite_store, Account("security", "compliance", ""),
+                ),
+            )
             sqlite_path.chmod(0o600)
             snapshot = root / "transfer.json"
             export_sqlite(sqlite_path, snapshot)
@@ -117,14 +142,18 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             with postgres.connect() as db:
                 dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
                 security_count = db.execute("SELECT COUNT(*) FROM security_acceptance_result").fetchone()[0]
+                recovery_count = db.execute("SELECT COUNT(*) FROM recovery_performance_acceptance").fetchone()[0]
             self.assertEqual(tuple(dispatch), ("succeeded", "PROJ-1"))
             self.assertEqual(security_count, 9)
+            self.assertEqual(recovery_count, 1)
             db = postgres.connect()
             try:
                 with self.assertRaises(Exception):
                     db.execute("UPDATE jira_creation_intent SET marker = ?", ("rbi-" + "0" * 32,))
                 with self.assertRaises(Exception):
                     db.execute("DELETE FROM security_acceptance_result")
+                with self.assertRaises(Exception):
+                    db.execute("DELETE FROM recovery_performance_acceptance")
             finally:
                 db.close()
 

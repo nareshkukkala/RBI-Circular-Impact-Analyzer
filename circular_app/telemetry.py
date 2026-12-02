@@ -23,6 +23,8 @@ SAFE_FIELDS = frozenset({
     "unsupported_approved", "unsupported_exported",
     "security_status", "security_control_count", "security_passed_count", "security_failed_count",
     "security_incomplete_count", "security_provider_count", "security_local_count",
+    "acceptance_status", "recovery_evidence_source", "performance_evidence_source", "acceptance_correlation_id",
+    "rpo_seconds", "rto_seconds", "target_status", "cohort_size", "numerator", "denominator", "owner", "remediation",
 })
 
 

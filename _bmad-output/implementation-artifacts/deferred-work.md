@@ -89,3 +89,9 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-6-2-complete-security-isolation-and-audit-acceptance.md`
   summary: Define and enforce a maximum age policy for security evidence timestamps.
   evidence: Timestamps are normalized and bounded, but no approved freshness window or clock-skew policy exists; release policy must establish the window before stale-evidence blocking is enabled.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-3-verify-recovery-and-pilot-performance-targets.md`
+  summary: Execute recovery failure-injection drills and representative pilot load against managed staging providers.
+  evidence: Local recovery/readiness fixtures, processing metrics, target comparisons, and explicit local/provider labels are covered; managed PostgreSQL/object-store/AWS execution and operator cleanup require authorized staging access.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-3-verify-recovery-and-pilot-performance-targets.md`
+  summary: Bind recovery/performance provider evidence signatures to a trusted staging key and verify signed payloads cryptographically.
+  evidence: Provider evidence envelopes validate bounded identity, issued time, and signature shape; the trusted key and provider payload contract remain an external integration decision.

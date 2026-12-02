@@ -18,6 +18,7 @@ from wsgiref.validate import validator
 from circular_app.__main__ import application
 from circular_app.access import Account
 from circular_app.sources import Store
+from circular_app.telemetry import configure_logging
 
 
 class ReviewDeliveryE2ETests(unittest.TestCase):
@@ -49,9 +50,12 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
             "<p>The publication provides operational context for verification review "
             "retention reporting owners dates evidence approvals and product controls.</p>"
         ).encode()
+        self.log_stream = StringIO()
+        logger = configure_logging()
+        logger.handlers[0].stream = self.log_stream
         self.app = validator(application(
             self.store, self.password, lambda url: (url, "text/html", raw),
-            named_accounts=accounts,
+            named_accounts=accounts, logger=logger,
         ))
         _, _, home = self.request("Asha", "/")
         self.token = re.search(rb'name="token" value="([^"]+)"', home)[1].decode()
@@ -325,6 +329,57 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
         self.assertEqual(payload["security"]["status"], "ready")
         self.assertIn("route-security-1", body.decode())
         self.assertNotIn("password", body.decode().lower())
+        recovery_performance = {
+            "recovery": {
+                "workspace_key": self.store.workspace_key, "backup_id": "route-backup",
+                "evidence_source": "deterministic_local", "status": "succeeded",
+                "failure_injection": "passed",
+                "rpo_seconds": 120, "rto_seconds": 240, "integrity": True,
+                "readiness_status": "ready", "readiness_code": "service_ready",
+                "operator_action": "quarterly_restore_drill", "owner": "operations-owner",
+                "remediation": "Rerun the recovery drill if a target is missed.",
+                "correlation_id": "route-recovery", "measured_at": "2026-12-02T00:00:00Z",
+            },
+            "performance": {
+                "workspace_key": self.store.workspace_key, "evidence_source": "deterministic_local",
+                "draft_time": {"p50_seconds": 120, "p95_seconds": 240, "cohort_size": 2},
+                "queue_delay": {"p50_ms": 100, "p95_ms": 200, "sample_size": 2},
+                "errors": {"numerator": 0, "denominator": 2},
+                "retries": {"numerator": 0, "denominator": 2},
+                "manual_review": {"numerator": 1, "denominator": 2},
+                "scan_status": {"text": 2, "scan": 0, "other": 0},
+                "correlation_id": "route-performance", "owner": "operations-owner",
+                "remediation": "Collect another representative cohort.", "measured_at": "2026-12-02T00:00:00Z",
+            },
+        }
+        status, headers, _ = self.request("ProductAdmin", "/pilot/release-checklist", {
+            "token": self.token, "recovery_performance": json.dumps(recovery_performance),
+        })
+        self.assertEqual((status, headers.get("Location")), (303, "/pilot/release-checklist"))
+        status, _, body = self.request("ProductAdmin", "/pilot/release-checklist?format=json")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["recovery_performance"]["status"], "ready")
+        self.assertIn("route-recovery", body.decode())
+        events = [json.loads(line) for line in self.log_stream.getvalue().splitlines() if line.strip()]
+        acceptance_events = [event for event in events if event.get("event") == "recovery.performance.acceptance"]
+        self.assertTrue(acceptance_events)
+        self.assertEqual(acceptance_events[-1]["acceptance_status"], "ready")
+        self.assertEqual(acceptance_events[-1]["recovery_evidence_source"], "deterministic_local")
+        self.assertEqual(acceptance_events[-1]["performance_evidence_source"], "deterministic_local")
+        self.assertNotIn("source_text", self.log_stream.getvalue())
+        blocked_recovery = copy.deepcopy(recovery_performance)
+        blocked_recovery["recovery"]["rpo_seconds"] = 86_401
+        status, headers, _ = self.request("ProductAdmin", "/pilot/release-checklist", {
+            "token": self.token, "recovery_performance": json.dumps(blocked_recovery),
+        })
+        self.assertEqual((status, headers.get("Location")), (303, "/pilot/release-checklist"))
+        status, _, body = self.request("ProductAdmin", "/pilot/release-checklist?format=json")
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["recovery_performance"]["status"], "blocked")
+        self.assertEqual(payload["status"], "blocked")
+        self.assertIn("recovery_performance_target_missed", payload["blockers"], payload)
         blocked_manifest = copy.deepcopy(security_manifest)
         blocked_manifest["version"] = 2
         blocked_results = copy.deepcopy(security_result)

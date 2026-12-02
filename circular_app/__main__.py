@@ -22,6 +22,7 @@ from .catalog import Catalog
 from .pilot import Pilot
 from .scenarios import ScenarioError, ScenarioService
 from .security_acceptance import SecurityAcceptanceError, SecurityAcceptanceService
+from .recovery_performance import RecoveryPerformanceError, RecoveryPerformanceService
 from .memberships import MembershipError, MembershipStore
 from .inspection import source_view
 from . import workspace
@@ -41,7 +42,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run",
-    "security_acceptance_manifest", "security_acceptance_result",
+    "security_acceptance_manifest", "security_acceptance_result", "recovery_performance_acceptance",
 })
 
 
@@ -280,6 +281,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         audit_cutoff = audit_retention
     base_catalog, base_pilot = Catalog(store), Pilot(store)
     base_security = SecurityAcceptanceService(store)
+    base_recovery_performance = RecoveryPerformanceService(store)
     base_scenarios = ScenarioService(store)
     base_memberships = MembershipStore(store)
     base_jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
@@ -300,7 +302,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         selection_fields = None
         store = base_workflow.store
         workflow = base_workflow
-        catalog, pilot, scenarios, security = base_catalog, base_pilot, base_scenarios, base_security
+        catalog, pilot, scenarios, security, recovery_performance = base_catalog, base_pilot, base_scenarios, base_security, base_recovery_performance
         memberships = base_memberships
         jobs = base_jobs
 
@@ -425,6 +427,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             workflow = Workflow(store)
             catalog, pilot = Catalog(store), Pilot(store)
             security = SecurityAcceptanceService(store)
+            recovery_performance = RecoveryPerformanceService(store)
             scenarios = ScenarioService(store)
             memberships = MembershipStore(store)
             jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
@@ -682,17 +685,25 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     version = int(filters["version"]) if filters.get("version") else None
                     security_manifest_id = filters.get("security_manifest_id") or None
                     security_version = int(filters["security_version"]) if filters.get("security_version") else None
+                    recovery_performance_id = filters.get("recovery_performance_id") or None
                     checklist = scenarios.checklist(
                         manifest_id=manifest_id, version=version, context=context, security=security,
                         security_manifest_id=security_manifest_id, security_version=security_version,
+                        recovery_performance=recovery_performance, recovery_performance_id=recovery_performance_id,
                     )
-                except (ValueError, ScenarioError, AuthorizationDenied):
+                except (ValueError, ScenarioError, AuthorizationDenied, RecoveryPerformanceError):
                     return respond("404 Not Found")
                 if filters.get("format") == "json" or "application/json" in env.get("HTTP_ACCEPT", ""):
                     return respond("200 OK", json.dumps(checklist, ensure_ascii=False, sort_keys=True).encode(),
                                    "application/json; charset=utf-8")
                 return respond("200 OK", page("Pilot release checklist",
-                    workspace.release_checklist_page(scenarios, actor, csrf, context=context, security=security), role=user_role))
+                    workspace.release_checklist_page(
+                        scenarios, actor, csrf, context=context, security=security,
+                        recovery_performance=recovery_performance,
+                        manifest_id=manifest_id, version=version,
+                        security_manifest_id=security_manifest_id, security_version=security_version,
+                        recovery_performance_id=recovery_performance_id,
+                    ), role=user_role))
             if method == "POST":
                 if actor not in {"compliance", "product"}:
                     return respond("403 Forbidden")
@@ -700,7 +711,16 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     fields = urlencoded(env, 300000)
                     if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
                         raise PermissionError
-                    if fields.get("security_manifest"):
+                    if fields.get("recovery_performance"):
+                        evidence = json.loads(fields.get("recovery_performance", ""))
+                        if not isinstance(evidence, dict):
+                            raise RecoveryPerformanceError("Recovery/performance evidence must be an object.")
+                        recovery_result = recovery_performance.run(
+                            recovery=evidence.get("recovery"), performance=evidence.get("performance"),
+                            actor=actor, context=context, request_id=request_marker,
+                        )
+                        checklist = recovery_result
+                    elif fields.get("security_manifest"):
                         manifest = json.loads(fields.get("security_manifest", ""))
                         results = json.loads(fields.get("security_results", "[]")) if fields.get("security_results") else []
                         provider_evidence = json.loads(fields.get("provider_evidence", "null")) if fields.get("provider_evidence") else None
@@ -711,16 +731,37 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         checklist = scenarios.run(manifest, actor, context=context, request_id=request_marker)
                 except PermissionError:
                     return respond("403 Forbidden")
-                except (ValueError, ScenarioError, IntakeError, AuthorizationDenied) as exc:
+                except (ValueError, ScenarioError, IntakeError, AuthorizationDenied, RecoveryPerformanceError) as exc:
                     emit(logger, "scenario.validation", request_id=request_marker, outcome="failed",
                          failure_code=getattr(exc, "code", "scenario_invalid"))
                     return respond("422 Unprocessable Entity", page("Pilot release checklist",
-                        workspace.release_checklist_page(scenarios, actor, csrf, str(exc), context=context, security=security), role=user_role))
+                        workspace.release_checklist_page(
+                            scenarios, actor, csrf, str(exc), context=context, security=security,
+                            recovery_performance=recovery_performance,
+                            manifest_id=manifest_id, version=version,
+                            security_manifest_id=security_manifest_id, security_version=security_version,
+                            recovery_performance_id=recovery_performance_id,
+                        ), role=user_role))
                 if "control_count" in checklist:
                     emit(logger, "security.acceptance", request_id=request_marker, security_status=checklist["status"],
                          security_control_count=checklist["control_count"], security_passed_count=checklist["passed"],
                          security_failed_count=checklist["failed"], security_incomplete_count=checklist["incomplete"],
                          security_provider_count=checklist["provider_count"], security_local_count=checklist["local_count"])
+                elif "acceptance_id" in checklist:
+                    recovery_evidence = checklist["recovery"]
+                    performance_evidence = checklist["performance"]
+                    emit(logger, "recovery.performance.acceptance", request_id=request_marker,
+                         acceptance_status=checklist["status"],
+                         recovery_evidence_source=checklist["evidence_source"]["recovery"],
+                         performance_evidence_source=checklist["evidence_source"]["performance"],
+                         acceptance_correlation_id=checklist["correlation_id"],
+                         rpo_seconds=recovery_evidence.get("rpo_seconds"),
+                         rto_seconds=recovery_evidence.get("rto_seconds"),
+                         draft_p95_seconds=performance_evidence["draft_time"].get("p95_seconds"),
+                         cohort_size=performance_evidence["draft_time"].get("cohort_size"),
+                         retry_rate=performance_evidence["retries"].get("percent"),
+                         manual_review_rate=performance_evidence["manual_review"].get("percent"),
+                         owner=checklist["owner"], remediation=checklist["remediation"])
                 else:
                     emit(logger, "scenario.validation", request_id=request_marker, outcome=checklist["status"],
                          scenario_count=checklist["scenario_count"], succeeded_count=checklist["passed"],

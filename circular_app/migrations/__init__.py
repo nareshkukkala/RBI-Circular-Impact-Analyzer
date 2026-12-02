@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 15
+CURRENT_SCHEMA_VERSION = 16
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
@@ -15,6 +15,7 @@ REQUIRED_TABLES = frozenset({
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision",
     "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result",
+    "recovery_performance_acceptance",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -49,6 +50,7 @@ REQUIRED_COLUMNS = {
     "scenario_run": {"id", "run_id", "manifest_id", "manifest_version", "workspace_key", "scenario_id", "scenario_fingerprint", "assessment", "assessment_revision", "source_id", "status", "expected_outcome", "observed_outcome", "blocker_code", "trace", "actor_ref", "request_id", "created_at"},
     "security_acceptance_manifest": {"id", "manifest_id", "workspace_key", "version", "digest", "evidence_mode", "scope", "manifest", "actor_ref", "request_id", "created_at"},
     "security_acceptance_result": {"id", "result_id", "manifest_id", "manifest_version", "workspace_key", "test_id", "control_code", "category", "mandatory", "expected_outcome", "outcome", "evidence_source", "correlation_id", "actor_ref", "timestamp", "audit_code", "audit_recorded", "disclosed", "owner", "next_action", "result_fingerprint", "result", "created_at"},
+    "recovery_performance_acceptance": {"id", "acceptance_id", "workspace_key", "recovery_source", "performance_source", "status", "recovery", "performance", "comparison", "owner", "remediation", "correlation_id", "fingerprint", "actor_ref", "request_id", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -80,6 +82,7 @@ REQUIRED_INDEXES = {
     "scenario_run": {"scenario_run_workspace_idx", "scenario_run_manifest_idx", "scenario_run_identity_idx"},
     "security_acceptance_manifest": {"security_acceptance_manifest_workspace_idx", "security_acceptance_manifest_identity_idx"},
     "security_acceptance_result": {"security_acceptance_result_workspace_idx", "security_acceptance_result_manifest_idx", "security_acceptance_result_identity_idx"},
+    "recovery_performance_acceptance": {"recovery_performance_acceptance_workspace_idx", "recovery_performance_acceptance_identity_idx"},
 }
 
 
@@ -1008,6 +1011,55 @@ POSTGRES_SECURITY_ACCEPTANCE_MIGRATION = Migration(
 )
 
 
+SQLITE_RECOVERY_PERFORMANCE_MIGRATION = Migration(
+    16,
+    "recovery_performance_acceptance",
+    (
+        """CREATE TABLE IF NOT EXISTS recovery_performance_acceptance (
+            id INTEGER PRIMARY KEY,
+            acceptance_id TEXT NOT NULL UNIQUE,
+            workspace_key TEXT NOT NULL,
+            recovery_source TEXT NOT NULL CHECK (recovery_source IN ('deterministic_local', 'staging_provider')),
+            performance_source TEXT NOT NULL CHECK (performance_source IN ('deterministic_local', 'staging_provider')),
+            status TEXT NOT NULL CHECK (status IN ('ready', 'blocked', 'incomplete')),
+            recovery TEXT NOT NULL,
+            performance TEXT NOT NULL,
+            comparison TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            remediation TEXT NOT NULL,
+            correlation_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, acceptance_id, fingerprint)
+        )""",
+        "CREATE INDEX IF NOT EXISTS recovery_performance_acceptance_workspace_idx ON recovery_performance_acceptance(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS recovery_performance_acceptance_identity_idx ON recovery_performance_acceptance(workspace_key, acceptance_id, fingerprint)",
+        """CREATE TRIGGER IF NOT EXISTS recovery_performance_acceptance_immutable_update
+           BEFORE UPDATE ON recovery_performance_acceptance
+           BEGIN SELECT RAISE(ABORT, 'recovery performance acceptance is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS recovery_performance_acceptance_immutable_delete
+           BEFORE DELETE ON recovery_performance_acceptance
+           BEGIN SELECT RAISE(ABORT, 'recovery performance acceptance is immutable'); END""",
+    ),
+)
+
+
+POSTGRES_RECOVERY_PERFORMANCE_MIGRATION = Migration(
+    SQLITE_RECOVERY_PERFORMANCE_MIGRATION.version,
+    SQLITE_RECOVERY_PERFORMANCE_MIGRATION.name,
+    tuple(statement for statement in _postgresize(SQLITE_RECOVERY_PERFORMANCE_MIGRATION).statements
+          if not statement.startswith("CREATE TRIGGER")) + (
+        """CREATE OR REPLACE FUNCTION recovery_performance_acceptance_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'recovery performance acceptance is immutable'; END; $$""",
+        """CREATE TRIGGER recovery_performance_acceptance_immutable
+           BEFORE UPDATE OR DELETE ON recovery_performance_acceptance
+           FOR EACH ROW EXECUTE FUNCTION recovery_performance_acceptance_immutable()""",
+    ),
+)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -1112,17 +1164,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_SECURITY_ACCEPTANCE_MIGRATION
+        return SQLITE_RECOVERY_PERFORMANCE_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_SECURITY_ACCEPTANCE_MIGRATION
+        return POSTGRES_RECOVERY_PERFORMANCE_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION, SQLITE_SECURITY_ACCEPTANCE_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION, SQLITE_SECURITY_ACCEPTANCE_MIGRATION, SQLITE_RECOVERY_PERFORMANCE_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION, POSTGRES_SECURITY_ACCEPTANCE_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION, POSTGRES_SECURITY_ACCEPTANCE_MIGRATION, POSTGRES_RECOVERY_PERFORMANCE_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 

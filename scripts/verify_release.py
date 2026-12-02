@@ -156,7 +156,8 @@ def verify_security_contract():
         if any(marker.lower() in content for marker in forbidden):
             raise ReleaseVerificationError("RELEASE_SECRET_CONTRACT_FAILED")
     runbook = _read(ROOT / "deployment" / "staging" / "RUNBOOK.md", "RELEASE_SECURITY_FILE_MISSING").casefold()
-    for marker in ("security acceptance", "provider-backed evidence", "mandatory control", "cross-tenant"):
+    for marker in ("security acceptance", "provider-backed evidence", "mandatory control", "cross-tenant",
+                   "recovery and pilot performance gate", "rpo", "rto", "draft p50/p95"):
         if marker not in runbook:
             raise ReleaseVerificationError("RELEASE_SECURITY_RUNBOOK_CONTRACT_FAILED")
     try:

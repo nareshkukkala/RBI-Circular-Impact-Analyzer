@@ -503,7 +503,8 @@ class ScenarioService:
                 "blocker_code": row["blocker_code"], "trace": trace, "created_at": row["created_at"], "reused": reused}
 
     def checklist(self, manifest_id=None, version=None, context=None, security=None,
-                  security_manifest_id=None, security_version=None):
+                  security_manifest_id=None, security_version=None, recovery_performance=None,
+                  recovery_performance_id=None):
         current = self._read_context(context)
         with closing(self.store.connect()) as db:
             if manifest_id is None:
@@ -515,7 +516,8 @@ class ScenarioService:
                 result = {"status": "incomplete", "manifest": None, "scenario_count": 0, "passed": 0,
                         "blocked": 0, "incomplete": 0, "failed": 0, "scenarios": [],
                         "blockers": ["manifest_unavailable"], "unsupported_approved": 0, "unsupported_exported": 0}
-                return self._with_security(result, security, current, security_manifest_id, security_version)
+                return self._with_security(result, security, current, security_manifest_id, security_version,
+                                           recovery_performance, recovery_performance_id)
             rows = db.execute("SELECT * FROM scenario_run WHERE workspace_key=? AND manifest_id=? AND manifest_version=? ORDER BY id",
                               (self.workspace_key, row["manifest_id"], row["version"])).fetchall()
             visible = []
@@ -535,24 +537,41 @@ class ScenarioService:
                         continue
                 visible.append(self._run_result(item))
             return self._with_security(self._checklist_from_rows(row, visible), security, current,
-                                       security_manifest_id, security_version)
+                                       security_manifest_id, security_version, recovery_performance,
+                                       recovery_performance_id)
 
     @staticmethod
-    def _with_security(checklist, security, context, security_manifest_id=None, security_version=None):
-        if security is None:
-            return checklist
-        security_checklist = security.checklist(manifest_id=security_manifest_id, version=security_version,
-                                                context=context)
+    def _with_security(checklist, security, context, security_manifest_id=None, security_version=None,
+                       recovery_performance=None, recovery_performance_id=None):
         checklist = dict(checklist)
-        checklist["security"] = security_checklist
-        if security_checklist["status"] != "ready":
-            checklist["blockers"] = list(checklist.get("blockers", []))
-            checklist["blockers"].extend(
-                f"security_{item.get('code', 'blocked') if isinstance(item, dict) else item}"
-                for item in security_checklist.get("blockers", [])
-            )
-            checklist["blockers"] = list(dict.fromkeys(checklist["blockers"]))
-            checklist["status"] = "blocked" if security_checklist["status"] == "blocked" else "incomplete"
+        if security is not None:
+            security_checklist = security.checklist(manifest_id=security_manifest_id, version=security_version,
+                                                    context=context)
+            checklist["security"] = security_checklist
+            if security_checklist["status"] != "ready":
+                checklist["blockers"] = list(checklist.get("blockers", []))
+                checklist["blockers"].extend(
+                    f"security_{item.get('code', 'blocked') if isinstance(item, dict) else item}"
+                    for item in security_checklist.get("blockers", [])
+                )
+                checklist["blockers"] = list(dict.fromkeys(checklist["blockers"]))
+                checklist["status"] = "blocked" if (
+                    checklist.get("status") == "blocked" or security_checklist["status"] == "blocked"
+                ) else "incomplete"
+        if recovery_performance is not None:
+            recovery_checklist = recovery_performance.checklist(acceptance_id=recovery_performance_id, context=context)
+            checklist = dict(checklist)
+            checklist["recovery_performance"] = recovery_checklist
+            if recovery_checklist["status"] != "ready":
+                checklist["blockers"] = list(checklist.get("blockers", []))
+                checklist["blockers"].extend(
+                    f"recovery_performance_{item.get('code', 'blocked') if isinstance(item, dict) else item}"
+                    for item in recovery_checklist.get("blockers", [])
+                )
+                checklist["blockers"] = list(dict.fromkeys(checklist["blockers"]))
+                checklist["status"] = "blocked" if (
+                    checklist.get("status") == "blocked" or recovery_checklist["status"] == "blocked"
+                ) else "incomplete"
         return checklist
 
     def _checklist_from_rows(self, manifest_row, results):

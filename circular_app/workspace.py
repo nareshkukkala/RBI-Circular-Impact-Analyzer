@@ -545,10 +545,17 @@ def pilot_page(pilot, role, csrf, error="", activity=None, context=None):
             f'<summary>Measure definitions</summary><dl>{names}</dl></details></section>')
 
 
-def release_checklist_page(scenarios, role, csrf, error="", context=None, security=None):
+def release_checklist_page(scenarios, role, csrf, error="", context=None, security=None,
+                           recovery_performance=None, manifest_id=None, version=None,
+                           security_manifest_id=None, security_version=None,
+                           recovery_performance_id=None):
     """Render a bounded scenario checklist without source or claim content."""
     manifests = scenarios.manifests(context=context)
-    checklist = scenarios.checklist(context=context, security=security)
+    checklist = scenarios.checklist(
+        manifest_id=manifest_id, version=version, context=context, security=security,
+        security_manifest_id=security_manifest_id, security_version=security_version,
+        recovery_performance=recovery_performance, recovery_performance_id=recovery_performance_id,
+    )
     report = escape(json.dumps(checklist, ensure_ascii=False, indent=2, sort_keys=True))
     alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
     options = "".join(
@@ -572,6 +579,11 @@ def release_checklist_page(scenarios, role, csrf, error="", context=None, securi
             '<label for="provider-evidence">Validated provider evidence envelope JSON (optional)</label>'
             '<textarea id="provider-evidence" name="provider_evidence" rows="4" maxlength="10000"></textarea>'
             '<button>Record security acceptance</button></form>'
+            '<form method="post" action="/pilot/release-checklist">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<label for="recovery-performance">Recovery and performance evidence JSON</label>'
+            '<textarea id="recovery-performance" name="recovery_performance" rows="10" maxlength="100000" required></textarea>'
+            '<button>Record recovery/performance acceptance</button></form>'
         )
     return (
         f'<p><a href="/pilot">Pilot scorecard</a> · <a href="/assessments">Assessments</a> · '

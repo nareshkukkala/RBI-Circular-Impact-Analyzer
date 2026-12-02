@@ -127,10 +127,16 @@ class ProcessingMonitor:
         retry_rate = _rate_percent(len(retried), len(jobs))
         manual_numerator = len([job for job in terminal if job["status"] == "blocked" or job["next_action"] == "manual_review"])
         manual_rate = _rate_percent(manual_numerator, len(terminal))
+        retry_numerator, retry_denominator = len(retried), len(jobs)
+        manual_denominator = len(terminal)
         if retry_observations:
             retry_rate = _observation_rate(retry_observations)
+            retry_numerator = sum(int(row["numerator"] or 0) for row in retry_observations)
+            retry_denominator = sum(int(row["denominator"] or 0) for row in retry_observations)
         if manual_observations:
             manual_rate = _observation_rate(manual_observations)
+            manual_numerator = sum(int(row["numerator"] or 0) for row in manual_observations)
+            manual_denominator = sum(int(row["denominator"] or 0) for row in manual_observations)
 
         job_by_id = {job["job_id"]: job for job in jobs}
         job_measurements = [lifecycle_measurements(job) for job in jobs]
@@ -145,9 +151,16 @@ class ProcessingMonitor:
             "jobs": {"total": len(jobs), "terminal": len(terminal), "completed": len([job for job in terminal if job["status"] == "completed"]),
                       "failed": len(failed), "blocked": len([job for job in terminal if job["status"] == "blocked"]),
                       "failure_rate_percent": _rate_percent(len(failed), len(terminal)),
-                      "retry_rate_percent": retry_rate, "manual_review_rate_percent": manual_rate,
+                      "failure_rate": {"numerator": len(failed), "denominator": len(terminal),
+                                       "percent": _rate_percent(len(failed), len(terminal))},
+                      "retry_rate_percent": retry_rate,
+                      "retry_rate": {"numerator": retry_numerator, "denominator": retry_denominator, "percent": retry_rate},
+                      "manual_review_rate_percent": manual_rate,
+                      "manual_review_rate": {"numerator": manual_numerator, "denominator": manual_denominator, "percent": manual_rate},
                       "stuck": stuck},
             "lifecycle": {"stages": len(stages), "stage_samples": len(stage_durations),
+                          "queue_delay_samples": len(queue_delays), "job_duration_samples": len(job_durations),
+                          "stage_duration_samples": len(stage_durations),
                           "queue_delay_p50_ms": _percentile(queue_delays, 0.50),
                           "queue_delay_p95_ms": _percentile(queue_delays, 0.95),
                           "job_duration_p50_ms": _percentile(job_durations, 0.50),
