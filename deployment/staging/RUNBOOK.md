@@ -101,6 +101,8 @@ The evidence must cover two logical workspaces using the same database, identica
 
 For worker restart or queue redelivery, allow the lease to expire or run `python -m circular_app.worker --recover`, then verify the incomplete stage is reclaimed, completed stages remain completed, and no duplicate proposal, artifact, or audit event is created. Stale source, assessment, profile, baseline, membership, or configuration pins must end in a generic blocked status with `stale_input` or `authorization_denied`; do not fall back to newer content or local credentials. Status checks use the authorized `GET /jobs/{job_id}` route and expose only bounded progress, timestamps, safe failure codes, retry count, and next action.
 
+For an authorized failed-stage retry, use `POST /jobs/{job_id}/retry` with a fresh bounded `idempotency_key` and the CSRF token from the authenticated session. Confirm that the response keeps the same run for an unchanged, retryable configuration and queues only the failed stage; completed stages, artifacts, reviewed revisions, approvals, and audit history must remain unchanged. Repeating the same retry key must return the same job/run without another queue publication or retry audit event. If the retry limit is exhausted, the status must remain `manual_review`; if parser, model, template, processing configuration, source, or assessment pins change, the response must identify a new run linked to the prior failed run. The old run remains read-only failed/blocked history. A retry is never an approval or external dispatch authorization.
+
 Run the environment-boundary checks before sign-off:
 
 - Staging tasks can read only the staging bucket, staging queue, staging database, and staging secrets.

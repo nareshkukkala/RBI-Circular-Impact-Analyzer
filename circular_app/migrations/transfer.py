@@ -18,7 +18,7 @@ from ..artifacts import ArtifactScope, LocalArtifactStore, artifact_key
 TRANSFER_TABLES = (
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
-    "workspace_membership", "membership_audit", "durable_job", "durable_job_stage", "durable_job_audit",
+    "workspace_membership", "membership_audit", "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry",
 )
 TRANSFER_COLUMNS = {
     "source": ("id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
@@ -33,9 +33,10 @@ TRANSFER_COLUMNS = {
     "recovery_drill": ("id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"),
     "workspace_membership": ("id", "workspace_key", "identity_ref", "issuer", "role", "grants", "active", "version", "previous_id", "created_at", "updated_at", "actor_ref", "reason"),
     "membership_audit": ("id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"),
-    "durable_job": ("job_id", "workspace_key", "run_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"),
+    "durable_job": ("job_id", "workspace_key", "run_id", "parent_job_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"),
     "durable_job_stage": ("job_id", "stage", "run_id", "ordinal", "status", "progress", "attempts", "retry_count", "created_at", "started_at", "completed_at", "failure_code", "outcome_code", "result_revision", "lease_owner", "lease_expires_at", "idempotency_key"),
     "durable_job_audit": ("id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"),
+    "durable_job_retry": ("workspace_key", "request_key", "request_fingerprint", "prior_job_id", "result_job_id", "stage", "mode", "created_at"),
 }
 DB_COLUMNS = {table: columns[:-1] if table == "artifact" else columns for table, columns in TRANSFER_COLUMNS.items()}
 PRIMARY_KEYS = {
@@ -54,6 +55,7 @@ PRIMARY_KEYS = {
     "durable_job": ("job_id",),
     "durable_job_stage": ("job_id", "stage"),
     "durable_job_audit": ("id",),
+    "durable_job_retry": ("workspace_key", "request_key"),
 }
 MEMBERSHIP_IDENTITY = re.compile(r"oidc:[0-9a-f]{32}\Z")
 MEMBERSHIP_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
@@ -80,17 +82,21 @@ def _backfill_legacy_ownership(tables, workspace_key):
         {**row, "idempotency_key": None} if isinstance(row, dict) and tuple(row) == legacy_assessment else row
         for row in tables["assessment_revision"]
     ]
-    legacy_job = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column != "request_fingerprint")
+    legacy_job_v6 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column not in {"parent_job_id", "request_fingerprint"})
+    legacy_job_v7 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column != "parent_job_id")
     normalized_jobs = []
     for row in tables["durable_job"]:
-        if isinstance(row, dict) and tuple(row) == legacy_job:
+        if isinstance(row, dict) and tuple(row) == legacy_job_v6:
             fingerprint = hashlib.sha256(json.dumps(
                 {"job_id": row["job_id"], "idempotency_key": row["idempotency_key"]}, sort_keys=True,
             ).encode("utf-8")).hexdigest()
-            normalized_jobs.append({**row, "request_fingerprint": fingerprint})
+            normalized_jobs.append({**row, "parent_job_id": None, "request_fingerprint": fingerprint})
+        elif isinstance(row, dict) and tuple(row) == legacy_job_v7:
+            normalized_jobs.append({**row, "parent_job_id": None})
         else:
             normalized_jobs.append(row)
     tables["durable_job"] = normalized_jobs
+    tables.setdefault("durable_job_retry", [])
 
 
 def _membership_text(value, maximum):
@@ -158,6 +164,7 @@ def _validate_job_tables(tables, workspace_key):
         decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["durable_job"]}
         if (not isinstance(decoded["job_id"], str) or not re.fullmatch(r"job_[a-f0-9]{32}", decoded["job_id"])
                 or decoded["workspace_key"] != workspace_key
+                or (decoded["parent_job_id"] is not None and (not isinstance(decoded["parent_job_id"], str) or not re.fullmatch(r"job_[a-f0-9]{32}", decoded["parent_job_id"])))
                 or not isinstance(decoded["run_id"], str) or not re.fullmatch(r"run_[a-f0-9]{32}", decoded["run_id"])
                 or not isinstance(decoded["idempotency_key"], str) or not safe_key.fullmatch(decoded["idempotency_key"])
                 or not isinstance(decoded["request_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}", decoded["request_fingerprint"])
@@ -214,6 +221,22 @@ def _validate_job_tables(tables, workspace_key):
                 or decoded["idempotency_key"] in audit_keys):
             raise MigrationError("transfer durable job audit is invalid")
         audit_keys.add(decoded["idempotency_key"])
+    retry_keys = set()
+    for row in tables["durable_job_retry"]:
+        decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["durable_job_retry"]}
+        if (decoded["workspace_key"] != workspace_key
+                or not isinstance(decoded["request_key"], str) or not safe_key.fullmatch(decoded["request_key"])
+                or not isinstance(decoded["request_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}", decoded["request_fingerprint"])
+                or decoded["prior_job_id"] not in jobs or decoded["result_job_id"] not in jobs
+                or decoded["stage"] != jobs[decoded["prior_job_id"]]["stage"]
+                or decoded["mode"] not in {"same_run", "new_run", "manual_review"}
+                or decoded["request_key"] in retry_keys):
+            raise MigrationError("transfer durable job retry is invalid")
+        if decoded["mode"] == "same_run" and decoded["result_job_id"] != decoded["prior_job_id"]:
+            raise MigrationError("transfer durable job retry lineage is invalid")
+        if decoded["mode"] == "new_run" and jobs[decoded["result_job_id"]]["parent_job_id"] != decoded["prior_job_id"]:
+            raise MigrationError("transfer durable job retry parent is invalid")
+        retry_keys.add(decoded["request_key"])
 
 
 def _encode(value):
@@ -254,7 +277,7 @@ def export_sqlite(source_path, output_path, workspace_key=None):
             raise MigrationError("transfer workspace identity is invalid")
         tables = {}
         workspace_tables = {"source", "catalog_revision", "pilot_observation", "assessment_revision", "artifact",
-                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit"}
+                            "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry"}
         for table in TRANSFER_TABLES:
             if table == "workspace_identity":
                 rows = [{"singleton": 1, "key": selected_workspace}]
@@ -331,6 +354,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
         snapshot["tables"].setdefault("durable_job", [])
         snapshot["tables"].setdefault("durable_job_stage", [])
         snapshot["tables"].setdefault("durable_job_audit", [])
+        snapshot["tables"].setdefault("durable_job_retry", [])
     elif snapshot.get("schema_version") != CURRENT_SCHEMA_VERSION:
         raise MigrationError("transfer schema version is unsupported")
     tables = snapshot.get("tables")
@@ -370,7 +394,7 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                 decoded = {column: _decode(row[column]) for column in columns}
                 if table in {"source", "catalog_revision", "pilot_observation"} and decoded.get("workspace_key") is None:
                     decoded["workspace_key"] = incoming_key
-                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit"} and decoded.get("workspace_key") != incoming_key:
+                if table in {"source", "assessment_revision", "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit", "durable_job", "durable_job_audit", "durable_job_retry"} and decoded.get("workspace_key") != incoming_key:
                     raise MigrationError("transfer workspace ownership is invalid")
                 if table == "artifact":
                     if object_store is None or not isinstance(decoded["object_bytes"], bytes):

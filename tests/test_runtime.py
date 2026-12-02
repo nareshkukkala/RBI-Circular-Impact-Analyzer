@@ -103,6 +103,52 @@ class RuntimeTests(unittest.TestCase):
         response, _ = self.request(app, "/jobs/job_00000000000000000000000000000000", authorization=auth)
         self.assertEqual(response["status"], 404)
 
+    def test_job_retry_route_is_csrf_protected_and_idempotent(self):
+        publisher = MemoryQueuePublisher()
+        store = Store(Path(self.directory) / "workspace.sqlite3")
+        source_id, _ = store.save(
+            "https://rbi.org.in/retry", "https://rbi.org.in/retry", "RBI", "text/html",
+            b"<p>Retryable stage evidence.</p>",
+        )
+        app = self.make_app(store=store, publisher=publisher)
+        auth = "analyst:safe-password-123"
+        response, page = self.request(app, "/", authorization=auth)
+        token = re.search(rb'name="token" value="([^"]+)"', page).group(1).decode()
+        body = urlencode({"token": token, "source_id": source_id, "stage": "extraction", "idempotency_key": "route-retry-job"}).encode()
+        response, payload = self.request(
+            app, "/jobs", authorization=auth, method="POST", body=body,
+            content_type="application/x-www-form-urlencoded",
+        )
+        job = json.loads(payload)["job"]
+        with store.connect() as db, db:
+            db.execute(
+                "UPDATE durable_job SET status='failed', failure_code='stage_failed', next_action='manual_review' WHERE job_id=?",
+                (job["job_id"],),
+            )
+            db.execute(
+                "UPDATE durable_job_stage SET status='failed', failure_code='stage_failed' WHERE job_id=?",
+                (job["job_id"],),
+            )
+        retry_body = urlencode({"token": token, "idempotency_key": "route-retry-request"}).encode()
+        response, retry_payload = self.request(
+            app, f"/jobs/{job['job_id']}/retry", authorization=auth, method="POST",
+            body=retry_body, content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response["status"], 202)
+        self.assertTrue(json.loads(retry_payload)["accepted"])
+        response, duplicate = self.request(
+            app, f"/jobs/{job['job_id']}/retry", authorization=auth, method="POST",
+            body=retry_body, content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response["status"], 200)
+        self.assertFalse(json.loads(duplicate)["accepted"])
+        bad = urlencode({"token": "wrong", "idempotency_key": "route-retry-bad"}).encode()
+        response, _ = self.request(
+            app, f"/jobs/{job['job_id']}/retry", authorization=auth, method="POST",
+            body=bad, content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response["status"], 403)
+
     def test_production_config_requires_absolute_paths_and_valid_retention(self):
         values = self.config(RBI_AUDIT_RETENTION_DAYS="9999")
         self.assertEqual(RuntimeConfig.from_env(values).retention_days, 9999)

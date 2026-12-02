@@ -36,6 +36,8 @@ def safe_route(path):
         return re.sub(r"/[0-9]{1,18}", "/:id", path, count=1)
     if re.fullmatch(r"/jobs/job_[a-f0-9]{32}", path):
         return "/jobs/:id"
+    if re.fullmatch(r"/jobs/job_[a-f0-9]{32}/retry", path):
+        return "/jobs/:id/retry"
     return "/unmatched"
 
 

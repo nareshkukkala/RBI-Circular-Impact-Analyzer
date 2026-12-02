@@ -424,6 +424,38 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             return respond("303 See Other", extra=(("Location", "/"),))
 
         job_match = re.fullmatch(r"/jobs/(job_[a-f0-9]{32})", path)
+        retry_match = re.fullmatch(r"/jobs/(job_[a-f0-9]{32})/retry", path)
+        if method == "POST" and retry_match:
+            try:
+                fields = urlencoded(env, 20000)
+            except (TypeError, ValueError, UnicodeError):
+                return respond("400 Bad Request", b'{"error":"invalid_request"}\n', "application/json; charset=utf-8")
+            if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                return respond("403 Forbidden", b'{"error":"access_denied"}\n', "application/json; charset=utf-8")
+            try:
+                result, created = jobs.retry(
+                    retry_match[1],
+                    context=context,
+                    idempotency_key=fields.get("idempotency_key"),
+                    stage=fields.get("stage") or None,
+                    assessment_revision=int(fields["revision"]) if fields.get("revision") else None,
+                    source_version=int(fields["source_version"]) if fields.get("source_version") else None,
+                    source_digest=fields.get("source_digest") or None,
+                    parser_version=fields.get("parser_version") or None,
+                    model_version=fields.get("model_version") or None,
+                    template_version=fields.get("template_version") or None,
+                    configuration_version=fields.get("configuration_version") or None,
+                    correlation_id=request_marker,
+                )
+            except AuthorizationDenied:
+                return respond("404 Not Found", b'{"error":"unavailable"}\n', "application/json; charset=utf-8")
+            except (JobError, ValueError) as exc:
+                code = exc.code if isinstance(exc, JobError) else "invalid_request"
+                status = "409 Conflict" if code in {"retry_conflict", "idempotency_conflict", "stale_input"} else "422 Unprocessable Entity"
+                return respond(status, json.dumps({"error": code, "request_id": request_marker}).encode(), "application/json; charset=utf-8")
+            return respond("202 Accepted" if created else "200 OK",
+                           json.dumps({"job": result, "accepted": created}, separators=(",", ":")).encode(),
+                           "application/json; charset=utf-8")
         if method == "GET" and job_match:
             try:
                 result = jobs.status(job_match[1], context=context)

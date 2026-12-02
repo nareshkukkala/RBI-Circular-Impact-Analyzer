@@ -4,12 +4,12 @@ from contextlib import closing
 from dataclasses import dataclass
 
 
-CURRENT_SCHEMA_VERSION = 7
+CURRENT_SCHEMA_VERSION = 8
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
     "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit",
-    "durable_job", "durable_job_stage", "durable_job_audit",
+    "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -25,9 +25,10 @@ REQUIRED_COLUMNS = {
     "recovery_drill": {"id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"},
     "workspace_membership": {"id", "workspace_key", "identity_ref", "issuer", "role", "grants", "active", "version", "previous_id", "created_at", "updated_at", "actor_ref", "reason"},
     "membership_audit": {"id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"},
-    "durable_job": {"job_id", "workspace_key", "run_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"},
+    "durable_job": {"job_id", "workspace_key", "run_id", "parent_job_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"},
     "durable_job_stage": {"job_id", "stage", "run_id", "ordinal", "status", "progress", "attempts", "retry_count", "created_at", "started_at", "completed_at", "failure_code", "outcome_code", "result_revision", "lease_owner", "lease_expires_at", "idempotency_key"},
     "durable_job_audit": {"id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"},
+    "durable_job_retry": {"workspace_key", "request_key", "request_fingerprint", "prior_job_id", "result_job_id", "stage", "mode", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx"},
@@ -43,6 +44,7 @@ REQUIRED_INDEXES = {
     "durable_job": {"durable_job_workspace_idx", "durable_job_idempotency_idx", "durable_job_lease_idx"},
     "durable_job_stage": {"durable_job_stage_lease_idx", "durable_job_stage_status_idx"},
     "durable_job_audit": {"durable_job_audit_job_idx", "durable_job_audit_idempotency_idx"},
+    "durable_job_retry": {"durable_job_retry_request_idx", "durable_job_retry_prior_idx"},
 }
 
 
@@ -416,6 +418,31 @@ SQLITE_JOB_FINGERPRINT_MIGRATION = Migration(
 POSTGRES_JOB_FINGERPRINT_MIGRATION = _postgresize(SQLITE_JOB_FINGERPRINT_MIGRATION)
 
 
+SQLITE_JOB_RETRY_MIGRATION = Migration(
+    8,
+    "durable_job_retry_lineage",
+    (
+        "ALTER TABLE durable_job ADD COLUMN parent_job_id TEXT",
+        """CREATE TABLE IF NOT EXISTS durable_job_retry (
+            workspace_key TEXT NOT NULL,
+            request_key TEXT NOT NULL,
+            request_fingerprint TEXT NOT NULL,
+            prior_job_id TEXT NOT NULL REFERENCES durable_job(job_id),
+            result_job_id TEXT NOT NULL REFERENCES durable_job(job_id),
+            stage TEXT NOT NULL CHECK (stage IN ('extraction', 'ocr', 'model_proposal')),
+            mode TEXT NOT NULL CHECK (mode IN ('same_run', 'new_run', 'manual_review')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (workspace_key, request_key)
+        )""",
+        "CREATE INDEX IF NOT EXISTS durable_job_retry_request_idx ON durable_job_retry(workspace_key, request_key)",
+        "CREATE INDEX IF NOT EXISTS durable_job_retry_prior_idx ON durable_job_retry(workspace_key, prior_job_id, created_at)",
+    ),
+)
+
+
+POSTGRES_JOB_RETRY_MIGRATION = _postgresize(SQLITE_JOB_RETRY_MIGRATION)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -508,17 +535,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_JOB_FINGERPRINT_MIGRATION
+        return SQLITE_JOB_RETRY_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_JOB_FINGERPRINT_MIGRATION
+        return POSTGRES_JOB_RETRY_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 
@@ -537,9 +564,10 @@ def apply_migrations(connect, dialect="sqlite"):
             for statement in statements:
                 if (statement.startswith("ALTER TABLE assessment_revision ADD COLUMN workspace_key")
                         or statement.startswith("ALTER TABLE assessment_revision ADD COLUMN idempotency_key")
-                        or statement.startswith("ALTER TABLE durable_job ADD COLUMN request_fingerprint")):
+                        or statement.startswith("ALTER TABLE durable_job ADD COLUMN request_fingerprint")
+                        or statement.startswith("ALTER TABLE durable_job ADD COLUMN parent_job_id")):
                     table = "durable_job" if statement.startswith("ALTER TABLE durable_job") else "assessment_revision"
-                    column = "request_fingerprint" if table == "durable_job" else ("workspace_key" if "workspace_key" in statement else "idempotency_key")
+                    column = ("request_fingerprint" if "request_fingerprint" in statement else "parent_job_id") if table == "durable_job" else ("workspace_key" if "workspace_key" in statement else "idempotency_key")
                     if _has_column(connection, dialect, table, column):
                         continue
                 _execute(connection, statement)

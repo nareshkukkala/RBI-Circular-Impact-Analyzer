@@ -26,6 +26,17 @@ class JobTests(unittest.TestCase):
         )
         return store, context, source_id
 
+    def mark_failed(self, store, job_id, code="stage_failed", retry_count=0):
+        with store.connect() as db, db:
+            db.execute(
+                "UPDATE durable_job SET status='failed', failure_code=?, next_action='manual_review', retry_count=? WHERE job_id=?",
+                (code, retry_count, job_id),
+            )
+            db.execute(
+                "UPDATE durable_job_stage SET status='failed', failure_code=?, retry_count=? WHERE job_id=?",
+                (code, retry_count, job_id),
+            )
+
     def test_submission_commits_before_publication_and_message_is_reference_only(self):
         with TemporaryDirectory() as temp:
             store, context, source_id = self.make_workspace(Path(temp))
@@ -124,6 +135,35 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM durable_job_stage").fetchone()[0], 1)
                 self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM durable_job_audit").fetchone()[0], 1)
 
+    def test_backup_and_transfer_preserve_retry_lineage(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store, context, source_id = self.make_workspace(root)
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            original, _ = service.submit(source_id, "extraction", context, idempotency_key="lineage-1")
+            self.mark_failed(store, original["job_id"])
+            retried, _ = service.retry(
+                original["job_id"], context, idempotency_key="lineage-retry-1",
+                configuration_version="processing-v2",
+            )
+            snapshot = root / "lineage.json"
+            export_sqlite(store.path, snapshot)
+            payload = json.loads(snapshot.read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["tables"]["durable_job_retry"]), 1)
+            target = Store(root / "lineage-target.sqlite3")
+            import_snapshot(snapshot, target.connect, "sqlite", target.artifact_store)
+            with target.connect() as db:
+                lineage = db.execute(
+                    "SELECT prior_job_id, result_job_id, mode FROM durable_job_retry",
+                ).fetchone()
+                parent = db.execute(
+                    "SELECT parent_job_id FROM durable_job WHERE job_id=?",
+                    (retried["job_id"],),
+                ).fetchone()[0]
+            self.assertEqual(tuple(lineage), (original["job_id"], retried["job_id"], "new_run"))
+            self.assertEqual(parent, original["job_id"])
+
     def test_failed_publication_can_be_republished_for_same_request(self):
         class FailOnce:
             def __init__(self):
@@ -170,6 +210,152 @@ class JobTests(unittest.TestCase):
             self.assertTrue(result["terminal"])
             self.assertEqual(result["failure_code"], "unsupported_content_type")
             self.assertEqual(service.status(status["job_id"], context)["status"], "failed")
+            with self.assertRaises(JobError) as conflict:
+                service.retry(status["job_id"], context, idempotency_key="retry-unsupported")
+            self.assertEqual(conflict.exception.code, "retry_conflict")
+
+    def test_authorized_retry_is_idempotent_and_preserves_prior_run_history(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(source_id, "extraction", context, idempotency_key="retry-source-1")
+            self.mark_failed(store, status["job_id"])
+            retried, created = service.retry(status["job_id"], context, idempotency_key="retry-request-1")
+            self.assertTrue(created)
+            self.assertEqual(retried["job_id"], status["job_id"])
+            self.assertEqual(retried["status"], "queued")
+            duplicate, duplicate_created = service.retry(status["job_id"], context, idempotency_key="retry-request-1")
+            self.assertFalse(duplicate_created)
+            self.assertEqual(duplicate["run_id"], retried["run_id"])
+            with self.assertRaises(JobError) as conflict:
+                service.retry(
+                    status["job_id"], context, idempotency_key="retry-request-1",
+                    configuration_version="processing-v2",
+                )
+            self.assertEqual(conflict.exception.code, "idempotency_conflict")
+            self.assertEqual(len(publisher.messages), 2)
+            result = service.execute(publisher.messages[-1])
+            self.assertTrue(result["completed"])
+            with store.connect() as db:
+                retry_rows = db.execute("SELECT COUNT(*) FROM durable_job_retry").fetchone()[0]
+                audit_rows = db.execute(
+                    "SELECT COUNT(*) FROM durable_job_audit WHERE job_id=? AND event='retry_requested'",
+                    (status["job_id"],),
+                ).fetchone()[0]
+            self.assertEqual(retry_rows, 1)
+            self.assertEqual(audit_rows, 1)
+
+    def test_configuration_change_creates_linked_new_run_and_preserves_failed_run(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(source_id, "extraction", context, idempotency_key="retry-config-1")
+            self.mark_failed(store, status["job_id"])
+            retried, created = service.retry(
+                status["job_id"], context, idempotency_key="retry-request-config",
+                configuration_version="processing-v2",
+            )
+            self.assertTrue(created)
+            self.assertNotEqual(retried["job_id"], status["job_id"])
+            self.assertEqual(retried["parent_job_id"], status["job_id"])
+            self.assertEqual(retried["status"], "queued")
+            with store.connect() as db:
+                old = db.execute("SELECT status, configuration_version FROM durable_job WHERE job_id=?", (status["job_id"],)).fetchone()
+                lineage = db.execute(
+                    "SELECT mode, prior_job_id, result_job_id FROM durable_job_retry WHERE request_key=?",
+                    ("retry-request-config",),
+                ).fetchone()
+            self.assertEqual(tuple(old), ("failed", "processing-v1"))
+            self.assertEqual(tuple(lineage), ("new_run", status["job_id"], retried["job_id"]))
+            duplicate, duplicate_created = service.retry(
+                status["job_id"], context, idempotency_key="retry-request-config",
+                configuration_version="processing-v2",
+            )
+            self.assertFalse(duplicate_created)
+            self.assertEqual(duplicate["job_id"], retried["job_id"])
+            self.assertEqual(len(publisher.messages), 2)
+
+    def test_exhausted_retry_enters_manual_review_without_queue_publication(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(source_id, "extraction", context, idempotency_key="retry-exhausted-1", max_retries=0)
+            self.mark_failed(store, status["job_id"])
+            result, created = service.retry(status["job_id"], context, idempotency_key="retry-request-exhausted")
+            self.assertFalse(created)
+            self.assertEqual(result["next_action"], "manual_review")
+            self.assertEqual(len(publisher.messages), 1)
+            with store.connect() as db:
+                mode = db.execute("SELECT mode FROM durable_job_retry WHERE request_key=?", ("retry-request-exhausted",)).fetchone()[0]
+            self.assertEqual(mode, "manual_review")
+
+    def test_review_revision_change_blocks_retry_as_stale(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            assessment = Workflow(store).create(source_id, {
+                "entity": "bank-a", "product": "payments", "owner": "owner",
+                "classification": "material", "baseline": "baseline",
+            }, "analyst", context=context)
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(
+                source_id, "model_proposal", context, assessment=assessment,
+                assessment_revision=1, idempotency_key="retry-review-1",
+            )
+            Workflow(store).mutate(
+                assessment, 1, "analyst", "revise",
+                {"owner": "new-owner", "profile": "reviewed profile", "baseline": "reviewed baseline"},
+                context=context,
+            )
+            self.mark_failed(store, status["job_id"])
+            with self.assertRaises(JobError) as stale:
+                service.retry(status["job_id"], context, idempotency_key="retry-request-stale")
+            self.assertEqual(stale.exception.code, "stale_input")
+            self.assertEqual(len(publisher.messages), 1)
+
+    def test_retry_keeps_existing_reviewed_revision_unchanged(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            workflow = Workflow(store)
+            assessment = workflow.create(source_id, {
+                "entity": "bank-a", "product": "payments", "owner": "owner",
+                "classification": "material", "baseline": "baseline",
+            }, "analyst", context=context)
+            workflow.mutate(
+                assessment, 1, "analyst", "revise",
+                {"owner": "reviewed-owner", "profile": "reviewed profile", "baseline": "reviewed baseline"},
+                context=context,
+            )
+            before = workflow.history(assessment, context=context)[0]["data"]
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(
+                source_id, "model_proposal", context, assessment=assessment,
+                assessment_revision=2, idempotency_key="retry-reviewed-1",
+            )
+            self.mark_failed(store, status["job_id"])
+            retried, created = service.retry(status["job_id"], context, idempotency_key="retry-reviewed-request")
+            self.assertTrue(created)
+            self.assertEqual(retried["run_id"], status["run_id"])
+            after = workflow.history(assessment, context=context)[0]["data"]
+            self.assertEqual(after, before)
+
+    def test_retry_rechecks_current_entity_scope(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(source_id, "extraction", context, entity="bank-a", idempotency_key="retry-scope-1")
+            self.mark_failed(store, status["job_id"])
+            denied_context = local_context(store, Account("limited", "analyst", "", entities=("bank-b",)))
+            with self.assertRaises(AuthorizationDenied):
+                service.retry(status["job_id"], denied_context, idempotency_key="retry-request-denied")
+            self.assertEqual(len(publisher.messages), 1)
+            with store.connect() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM durable_job_retry").fetchone()[0], 0)
 
 
 if __name__ == "__main__":
