@@ -66,7 +66,7 @@ class StagingDeploymentTests(unittest.TestCase):
         self.assertNotEqual(web["Family"], worker["Family"])
         self.assertIn("circular_app.wsgi:app", web["ContainerDefinitions"][0]["Command"])
         self.assertEqual(worker["ContainerDefinitions"][0]["Command"], {"Ref": "WorkerCommand"})
-        self.assertNotIn("Default", self.parameters["WorkerCommand"])
+        self.assertEqual(self.parameters["WorkerCommand"]["Default"], "python,-m,circular_app.worker")
         for service_name in ("WebService", "WorkerService"):
             network = self.resources[service_name]["Properties"]["NetworkConfiguration"]["AwsvpcConfiguration"]
             self.assertEqual(network["AssignPublicIp"], "DISABLED")

@@ -6,17 +6,20 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlencode
 from wsgiref.util import setup_testing_defaults
 
 from circular_app.__main__ import application
 from circular_app.access import Account
 from circular_app.config import ConfigurationError, RuntimeConfig
 from circular_app.sources import Store
+from circular_app.jobs import MemoryQueuePublisher
 from circular_app.telemetry import configure_logging, emit
 
 
@@ -41,20 +44,21 @@ class RuntimeTests(unittest.TestCase):
             **extra,
         }
 
-    def make_app(self, logger=None, store=None):
+    def make_app(self, logger=None, store=None, publisher=None):
         store = store or Store(Path(self.directory) / "workspace.sqlite3")
         return application(
             store,
             "ignored",
             named_accounts=[Account("analyst", "analyst", "safe-password-123")],
             logger=logger or configure_logging(),
+            job_publisher=publisher,
         )
 
-    def request(self, app, path, authorization=None, request_id_value=None):
+    def request(self, app, path, authorization=None, request_id_value=None, method="GET", body=b"", content_type=""):
         env = {}
         setup_testing_defaults(env)
-        env.update(PATH_INFO=path, REQUEST_METHOD="GET", CONTENT_LENGTH="0", CONTENT_TYPE="")
-        env["wsgi.input"] = BytesIO()
+        env.update(PATH_INFO=path, REQUEST_METHOD=method, CONTENT_LENGTH=str(len(body)), CONTENT_TYPE=content_type)
+        env["wsgi.input"] = BytesIO(body)
         if authorization:
             env["HTTP_AUTHORIZATION"] = "Basic " + b64encode(authorization.encode()).decode()
         if request_id_value is not None:
@@ -66,6 +70,38 @@ class RuntimeTests(unittest.TestCase):
 
         body = app(env, start)
         return response, b"".join(body)
+
+    def test_jobs_routes_authorize_csrf_and_deduplicate(self):
+        publisher = MemoryQueuePublisher()
+        store = Store(Path(self.directory) / "workspace.sqlite3")
+        source_id, _ = store.save(
+            "https://rbi.org.in/jobs", "https://rbi.org.in/jobs", "RBI", "text/html",
+            b"<p>Payment providers shall report transactions and retain evidence for review.</p>",
+        )
+        app = self.make_app(store=store, publisher=publisher)
+        auth = "analyst:safe-password-123"
+        response, page = self.request(app, "/", authorization=auth)
+        self.assertEqual(response["status"], 200)
+        token = re.search(rb'name="token" value="([^"]+)"', page).group(1).decode()
+        body = urlencode({"token": token, "source_id": source_id, "stage": "extraction", "idempotency_key": "route-job-1"}).encode()
+        response, payload = self.request(app, "/jobs", authorization=auth, method="POST", body=body,
+                                         content_type="application/x-www-form-urlencoded")
+        self.assertEqual(response["status"], 202)
+        job = json.loads(payload)["job"]
+        response, status = self.request(app, f"/jobs/{job['job_id']}", authorization=auth)
+        self.assertEqual(response["status"], 200)
+        self.assertNotIn(b"source_digest", status)
+        self.assertNotIn(b"source_text", status)
+        response, duplicate = self.request(app, "/jobs", authorization=auth, method="POST", body=body,
+                                            content_type="application/x-www-form-urlencoded")
+        self.assertEqual(response["status"], 200)
+        self.assertFalse(json.loads(duplicate)["accepted"])
+        bad_body = urlencode({"token": "wrong", "source_id": source_id, "stage": "extraction", "idempotency_key": "route-job-2"}).encode()
+        response, _ = self.request(app, "/jobs", authorization=auth, method="POST", body=bad_body,
+                                   content_type="application/x-www-form-urlencoded")
+        self.assertEqual(response["status"], 403)
+        response, _ = self.request(app, "/jobs/job_00000000000000000000000000000000", authorization=auth)
+        self.assertEqual(response["status"], 404)
 
     def test_production_config_requires_absolute_paths_and_valid_retention(self):
         values = self.config(RBI_AUDIT_RETENTION_DAYS="9999")

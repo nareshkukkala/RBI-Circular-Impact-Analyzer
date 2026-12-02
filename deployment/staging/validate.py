@@ -198,7 +198,9 @@ def validate_manifest(path=TEMPLATE):
     missing = sorted(required - parameters.keys())
     if missing:
         raise StagingConfigurationError("STAGING_MANIFEST_PARAMETERS_MISSING", tuple(missing))
-    if any("Default" in parameters[name] for name in required):
+    if parameters["WorkerCommand"].get("Default") != "python,-m,circular_app.worker":
+        raise StagingConfigurationError("STAGING_WORKER_COMMAND_DEFAULT_INVALID")
+    if any("Default" in parameters[name] for name in required - {"WorkerCommand"}):
         raise StagingConfigurationError("STAGING_MANIFEST_DEFAULTS_UNSAFE")
     secret_parameters = {"StagingAccountsSecretArn", "StagingDatabaseSecretArn", "StagingOidcSecretArn"}
     if any(parameters[name].get("NoEcho") is not True for name in secret_parameters):

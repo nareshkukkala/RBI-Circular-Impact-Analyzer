@@ -17,7 +17,7 @@ This runbook describes the controlled staging boundary for the RBI Circular Impa
 - Run retention only from an authorized purge runtime after the customer policy is approved. Supply `RBI_RETENTION_POLICY_JSON` and execute `python3 -m circular_app.retention --sqlite /absolute/path/workspace.sqlite3 --dry-run` for evaluation; after reviewing the content-free summary, use `--confirm-purge` for deletion. The application ECS task role does not receive object-delete permission.
 - Confirm the ACM certificate, Route 53 hosted zone, staging origin, production account ID, and production origin are different and approved.
 - Confirm the staging Cognito issuer, app-client audience, JWKS endpoint, and revocation denylist are distinct from production. Do not claim hosted identity is enabled from the template alone; the signed-token and revocation probes below require live staging evidence.
-- Supply the approved worker command explicitly. This template has no worker default because the durable worker is delivered by Epic 4.
+- Confirm the worker command resolves to the pinned durable worker entrypoint: `python -m circular_app.worker`. Queue messages contain only job, run, workspace, stage, and idempotency references.
 
 ## Validate and preview
 
@@ -71,7 +71,7 @@ aws cloudformation deploy \
     StagingOidcSecretArn=STAGING_OIDC_SECRET_ARN \
     CertificateArn=STAGING_CERTIFICATE_ARN \
     StagingHostedZoneId=STAGING_HOSTED_ZONE_ID \
-    WorkerCommand=APPROVED,WORKER,COMMAND
+    WorkerCommand=python,-m,circular_app.worker
 ```
 
 Review the change set for the staging account, `Environment=staging` tags, private service subnets, encrypted storage, separate web/worker services, and the HTTPS listener. Do not execute a change set that contains production resources or secret values.
@@ -97,7 +97,9 @@ Run the Story 3.3 isolation evidence before pilot sign-off:
 python3 -m unittest tests.test_isolation
 ```
 
-The evidence must cover two logical workspaces using the same database, identical source bytes, separate entity grants, catalog and pilot ownership, generic cross-workspace denials, active-workspace selection, forged artifact scopes, and membership revocation. For future background submissions, serialize only `BackgroundAuthorizationEnvelope.as_dict()`; at execution reauthorize it against current membership and the pinned entity/revision. Do not add queue persistence or worker execution to this release. Record only the test result, safe request/correlation ID, denial code, and recovery action; never record document text, raw artifact keys, token values, or job payloads.
+The evidence must cover two logical workspaces using the same database, identical source bytes, separate entity grants, catalog and pilot ownership, generic cross-workspace denials, active-workspace selection, forged artifact scopes, and membership revocation. Durable submissions serialize only `BackgroundAuthorizationEnvelope.as_dict()` plus opaque job/stage references; before every stage the worker reauthorizes it against current membership and the pinned entity/revision. Record only the test result, safe request/correlation ID, denial code, stage, retry count, and recovery action; never record document text, raw artifact keys, token values, prompts, or job payloads.
+
+For worker restart or queue redelivery, allow the lease to expire or run `python -m circular_app.worker --recover`, then verify the incomplete stage is reclaimed, completed stages remain completed, and no duplicate proposal, artifact, or audit event is created. Stale source, assessment, profile, baseline, membership, or configuration pins must end in a generic blocked status with `stale_input` or `authorization_denied`; do not fall back to newer content or local credentials. Status checks use the authorized `GET /jobs/{job_id}` route and expose only bounded progress, timestamps, safe failure codes, retry count, and next action.
 
 Run the environment-boundary checks before sign-off:
 

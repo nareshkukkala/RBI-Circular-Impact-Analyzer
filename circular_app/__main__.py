@@ -26,6 +26,7 @@ from . import workspace
 from .identity import IdentityError, utc_timestamp
 from .telemetry import emit, emit_authentication, emit_request, request_id
 from .authorization import AuthorizationDenied, active_workspace_choices, local_context, resolve_context, denial_evidence
+from .jobs import DurableJobService, JobError
 
 
 _DEFAULT_RETENTION = object()
@@ -33,6 +34,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "source", "supplied_source_link", "workspace_identity", "assessment_revision",
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
     "workspace_membership", "membership_audit",
+    "durable_job", "durable_job_stage", "durable_job_audit",
 })
 
 
@@ -258,7 +260,7 @@ def urlencoded(env, limit=200000):
 
 def application(store, password, retrieve=fetch, reviewer_passwords=None, named_accounts=None,
                 audit_retention=_DEFAULT_RETENTION, logger=None, auth_mode="local",
-                identity_verifier=None):
+                identity_verifier=None, job_publisher=None):
     if auth_mode not in {"local", "oidc"} or (auth_mode == "oidc" and identity_verifier is None):
         raise ValueError("Hosted identity configuration is required for OIDC authentication.")
     base_workflow = Workflow(store)
@@ -271,6 +273,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         audit_cutoff = audit_retention
     base_catalog, base_pilot = Catalog(store), Pilot(store)
     base_memberships = MembershipStore(store)
+    base_jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
     accounts = named_accounts or [
         Account(role, role, secret) for role, secret in {"analyst": password, **(reviewer_passwords or {})}.items()
     ]
@@ -290,6 +293,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         workflow = base_workflow
         catalog, pilot = base_catalog, base_pilot
         memberships = base_memberships
+        jobs = base_jobs
 
         def respond(status, body=b"", content_type="text/html; charset=utf-8", extra=(), inline_pdf=False):
             status_code = int(status.split(" ", 1)[0])
@@ -412,11 +416,43 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             workflow = Workflow(store)
             catalog, pilot = Catalog(store), Pilot(store)
             memberships = MembershipStore(store)
+            jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
             membership = memberships.resolve(context.identity_ref, context.issuer)
         if path == "/workspace/select":
             if not selection_fields or not compare_digest(selection_fields.get("token", "").encode(), csrf.encode()):
                 return respond("403 Forbidden")
             return respond("303 See Other", extra=(("Location", "/"),))
+
+        job_match = re.fullmatch(r"/jobs/(job_[a-f0-9]{32})", path)
+        if method == "GET" and job_match:
+            try:
+                result = jobs.status(job_match[1], context=context)
+            except AuthorizationDenied:
+                return respond("404 Not Found", b'{"error":"unavailable"}\n', "application/json; charset=utf-8")
+            return respond("200 OK", json.dumps(result, separators=(",", ":")).encode(), "application/json; charset=utf-8")
+        if method == "POST" and path == "/jobs":
+            try:
+                fields = urlencoded(env, 20000)
+            except (TypeError, ValueError, UnicodeError):
+                return respond("400 Bad Request", b'{"error":"invalid_request"}\n', "application/json; charset=utf-8")
+            if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                return respond("403 Forbidden", b'{"error":"access_denied"}\n', "application/json; charset=utf-8")
+            try:
+                source_id = int(fields.get("source_id", "0"))
+                assessment = int(fields["assessment"]) if fields.get("assessment") else None
+                revision = int(fields["revision"]) if fields.get("revision") else None
+                result, created = jobs.submit(
+                    source_id, fields.get("stage", ""), context=context, assessment=assessment,
+                    assessment_revision=revision, source_version=int(fields["source_version"]) if fields.get("source_version") else None,
+                    source_digest=fields.get("source_digest") or None, idempotency_key=fields.get("idempotency_key"),
+                    entity=fields.get("entity") or None, correlation_id=request_marker,
+                )
+            except AuthorizationDenied:
+                return respond("404 Not Found", b'{"error":"unavailable"}\n', "application/json; charset=utf-8")
+            except (JobError, ValueError) as exc:
+                code = exc.code if isinstance(exc, JobError) else "invalid_request"
+                return respond("422 Unprocessable Entity", json.dumps({"error": code, "request_id": request_marker}).encode(), "application/json; charset=utf-8")
+            return respond("202 Accepted" if created else "200 OK", json.dumps({"job": result, "accepted": created}, separators=(",", ":")).encode(), "application/json; charset=utf-8")
         actor = account.role
         user_role = account.role
         restricted = account.entities is not None or actor == "audit"

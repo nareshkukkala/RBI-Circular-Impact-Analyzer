@@ -4,18 +4,19 @@ from contextlib import closing
 from dataclasses import dataclass
 
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 7
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
     "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit",
+    "durable_job", "durable_job_stage", "durable_job_audit",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
     "source": {"id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"},
     "supplied_source_link": {"source_id", "url"},
     "workspace_identity": {"singleton", "key"},
-    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created", "workspace_key"},
+    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created", "workspace_key", "idempotency_key"},
     "catalog_revision": {"kind", "id", "version", "workspace_key", "payload", "original", "actor", "created"},
     "pilot_observation": {"id", "workspace_key", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "actor", "recorded_at"},
     "artifact": {"id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at"},
@@ -24,6 +25,9 @@ REQUIRED_COLUMNS = {
     "recovery_drill": {"id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"},
     "workspace_membership": {"id", "workspace_key", "identity_ref", "issuer", "role", "grants", "active", "version", "previous_id", "created_at", "updated_at", "actor_ref", "reason"},
     "membership_audit": {"id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"},
+    "durable_job": {"job_id", "workspace_key", "run_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"},
+    "durable_job_stage": {"job_id", "stage", "run_id", "ordinal", "status", "progress", "attempts", "retry_count", "created_at", "started_at", "completed_at", "failure_code", "outcome_code", "result_revision", "lease_owner", "lease_expires_at", "idempotency_key"},
+    "durable_job_audit": {"id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx"},
@@ -36,6 +40,9 @@ REQUIRED_INDEXES = {
     "recovery_drill": {"recovery_drill_workspace_idx"},
     "workspace_membership": {"workspace_membership_identity_idx", "workspace_membership_active_idx"},
     "membership_audit": {"membership_audit_identity_idx"},
+    "durable_job": {"durable_job_workspace_idx", "durable_job_idempotency_idx", "durable_job_lease_idx"},
+    "durable_job_stage": {"durable_job_stage_lease_idx", "durable_job_stage_status_idx"},
+    "durable_job_audit": {"durable_job_audit_job_idx", "durable_job_audit_idempotency_idx"},
 }
 
 
@@ -311,6 +318,104 @@ POSTGRES_MEMBERSHIP_MIGRATION = Migration(
 )
 
 
+SQLITE_DURABLE_JOBS_MIGRATION = Migration(
+    6,
+    "durable_processing_jobs",
+    (
+        "ALTER TABLE assessment_revision ADD COLUMN idempotency_key TEXT",
+        "CREATE UNIQUE INDEX IF NOT EXISTS assessment_idempotency_idx ON assessment_revision(workspace_key, idempotency_key)",
+        """CREATE TABLE IF NOT EXISTS durable_job (
+            job_id TEXT PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            envelope TEXT NOT NULL,
+            entity TEXT NOT NULL,
+            stage TEXT NOT NULL CHECK (stage IN ('extraction', 'ocr', 'model_proposal')),
+            source_id INTEGER NOT NULL,
+            source_version INTEGER NOT NULL CHECK (source_version >= 1),
+            source_digest TEXT NOT NULL,
+            assessment INTEGER,
+            assessment_revision INTEGER,
+            profile_snapshot TEXT,
+            baseline_snapshot TEXT,
+            parser_version TEXT NOT NULL,
+            model_version TEXT NOT NULL,
+            template_version TEXT NOT NULL,
+            configuration_version TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'blocked')),
+            current_stage TEXT NOT NULL,
+            progress INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+            retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+            max_retries INTEGER NOT NULL DEFAULT 3 CHECK (max_retries BETWEEN 0 AND 10),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            queued_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            started_at TEXT,
+            completed_at TEXT,
+            failure_code TEXT,
+            outcome_code TEXT,
+            next_action TEXT NOT NULL,
+            lease_owner TEXT,
+            lease_expires_at TEXT,
+            correlation_id TEXT NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS durable_job_stage (
+            job_id TEXT NOT NULL REFERENCES durable_job(job_id),
+            stage TEXT NOT NULL CHECK (stage IN ('extraction', 'ocr', 'model_proposal')),
+            run_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+            status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'blocked')),
+            progress INTEGER NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+            attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            started_at TEXT,
+            completed_at TEXT,
+            failure_code TEXT,
+            outcome_code TEXT,
+            result_revision INTEGER,
+            lease_owner TEXT,
+            lease_expires_at TEXT,
+            idempotency_key TEXT NOT NULL,
+            PRIMARY KEY (job_id, stage),
+            UNIQUE (idempotency_key)
+        )""",
+        """CREATE TABLE IF NOT EXISTS durable_job_audit (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            job_id TEXT NOT NULL REFERENCES durable_job(job_id),
+            run_id TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            event TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL UNIQUE,
+            progress INTEGER,
+            code TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS durable_job_workspace_idx ON durable_job(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS durable_job_idempotency_idx ON durable_job(workspace_key, idempotency_key)",
+        "CREATE INDEX IF NOT EXISTS durable_job_lease_idx ON durable_job(status, lease_expires_at)",
+        "CREATE INDEX IF NOT EXISTS durable_job_stage_lease_idx ON durable_job_stage(status, lease_expires_at)",
+        "CREATE INDEX IF NOT EXISTS durable_job_stage_status_idx ON durable_job_stage(job_id, status, ordinal)",
+        "CREATE INDEX IF NOT EXISTS durable_job_audit_job_idx ON durable_job_audit(job_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS durable_job_audit_idempotency_idx ON durable_job_audit(idempotency_key)",
+    ),
+)
+
+
+POSTGRES_DURABLE_JOBS_MIGRATION = _postgresize(SQLITE_DURABLE_JOBS_MIGRATION)
+
+
+SQLITE_JOB_FINGERPRINT_MIGRATION = Migration(
+    7,
+    "durable_job_request_fingerprints",
+    ("ALTER TABLE durable_job ADD COLUMN request_fingerprint TEXT",),
+)
+
+
+POSTGRES_JOB_FINGERPRINT_MIGRATION = _postgresize(SQLITE_JOB_FINGERPRINT_MIGRATION)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -403,17 +508,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_MEMBERSHIP_MIGRATION
+        return SQLITE_JOB_FINGERPRINT_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_MEMBERSHIP_MIGRATION
+        return POSTGRES_JOB_FINGERPRINT_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 
@@ -430,8 +535,13 @@ def apply_migrations(connect, dialect="sqlite"):
             if version in applied:
                 continue
             for statement in statements:
-                if statement.startswith("ALTER TABLE assessment_revision ADD COLUMN workspace_key") and _has_column(connection, dialect, "assessment_revision", "workspace_key"):
-                    continue
+                if (statement.startswith("ALTER TABLE assessment_revision ADD COLUMN workspace_key")
+                        or statement.startswith("ALTER TABLE assessment_revision ADD COLUMN idempotency_key")
+                        or statement.startswith("ALTER TABLE durable_job ADD COLUMN request_fingerprint")):
+                    table = "durable_job" if statement.startswith("ALTER TABLE durable_job") else "assessment_revision"
+                    column = "request_fingerprint" if table == "durable_job" else ("workspace_key" if "workspace_key" in statement else "idempotency_key")
+                    if _has_column(connection, dialect, table, column):
+                        continue
                 _execute(connection, statement)
             _execute(connection, "INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (version, name))
         _ensure_workspace_ownership(connection, dialect)

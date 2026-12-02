@@ -10,7 +10,8 @@ MAX_REQUEST_ID_LENGTH = 64
 REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 SAFE_FIELDS = frozenset({
     "request_id", "method", "route", "status", "actor_outcome", "duration_ms", "outcome",
-    "identity_ref", "membership_id", "action", "timestamp",
+    "identity_ref", "membership_id", "action", "timestamp", "job_id", "run_id", "stage",
+    "progress", "retry_count", "failure_code", "queue_delay_ms", "correlation_id",
 })
 
 
@@ -27,12 +28,14 @@ def safe_route(path):
         return "/unmatched"
     if path in {"/", "/logout", "/assessments", "/catalog", "/catalog/profile",
                 "/catalog/baseline", "/catalog/baseline_pdf", "/pilot",
-                "/health/live", "/health/ready"}:
+                "/health/live", "/health/ready", "/jobs"}:
         return path
     if re.fullmatch(r"/assessments/[0-9]{1,18}(?:/[a-z_]+)?", path):
         return re.sub(r"/[0-9]{1,18}", "/:id", path, count=1)
     if re.fullmatch(r"/sources/[0-9]{1,18}(?:/(?:original|preview|extract))?", path):
         return re.sub(r"/[0-9]{1,18}", "/:id", path, count=1)
+    if re.fullmatch(r"/jobs/job_[a-f0-9]{32}", path):
+        return "/jobs/:id"
     return "/unmatched"
 
 

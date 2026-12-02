@@ -86,7 +86,13 @@ class Workflow:
         return identifier
 
     @staticmethod
-    def insert(db, identifier, revision, data, actor, event, workspace_key=None):
+    def insert(db, identifier, revision, data, actor, event, workspace_key=None, idempotency_key=None):
+        if idempotency_key:
+            db.execute(
+                "INSERT INTO assessment_revision (assessment,revision,payload,actor,event,workspace_key,idempotency_key) VALUES (?,?,?,?,?,?,?)",
+                (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key, idempotency_key),
+            )
+            return
         db.execute(
             "INSERT INTO assessment_revision (assessment,revision,payload,actor,event,workspace_key) VALUES (?,?,?,?,?,?)",
             (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key),
@@ -170,13 +176,15 @@ class Workflow:
                 visible.append(row)
         return visible
 
-    def mutate(self, identifier, expected, actor, action, fields, identity=None, context=None):
+    def mutate(self, identifier, expected, actor, action, fields, identity=None, context=None, idempotency_key=None):
         if action == "generate_model":
             from .model_provider import generate_proposals
             if actor != "analyst":
                 raise IntakeError("Only an Analyst can request model proposals.")
             records = self.history(identifier, context=context)
-            if not records or records[0]["revision"] != expected:
+            if not records:
+                raise IntakeError("This assessment changed. Reload the current revision.")
+            if records[0]["revision"] != expected:
                 raise IntakeError("This assessment changed. Reload the current revision.")
             text = records[0]["data"]["source_text"]
             if not text:
@@ -188,10 +196,21 @@ class Workflow:
                 "SELECT * FROM assessment_revision WHERE workspace_key=? AND assessment=? ORDER BY revision DESC LIMIT 1",
                 (self.workspace_key, identifier),
             ).fetchone()
-            if not row or row["revision"] != expected:
+            if not row:
                 raise IntakeError("This assessment changed. Reload the current revision.")
             data = json.loads(row["payload"])
             self._guard(context, entity=data.get("entity"), revision=expected, roles={actor})
+            if idempotency_key:
+                existing = db.execute(
+                    "SELECT * FROM assessment_revision WHERE workspace_key=? AND idempotency_key=?",
+                    (self.workspace_key, idempotency_key),
+                ).fetchone()
+                if existing:
+                    if existing["event"] != action or existing["actor"] != (identity or actor):
+                        raise IntakeError("This idempotency key is bound to a different request.")
+                    return decode(existing)["data"]
+            if row["revision"] != expected:
+                raise IntakeError("This assessment changed. Reload the current revision.")
             if action == "revise":
                 fields = dict(fields)
                 for kind in ("profile", "baseline"):
@@ -231,7 +250,7 @@ class Workflow:
                     exported["mapping"] = csv_mapping_from_env()
                     exported["origin"] = workspace_origin()
                     exported["stories"] = [story["id"] for story in active_stories(data)]
-            self.insert(db, identifier, expected + 1, data, identity or actor, action, self.workspace_key)
+            self.insert(db, identifier, expected + 1, data, identity or actor, action, self.workspace_key, idempotency_key)
         return data
 
 

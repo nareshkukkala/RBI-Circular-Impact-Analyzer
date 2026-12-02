@@ -120,7 +120,8 @@
     },
     "WorkerCommand": {
       "Type": "CommaDelimitedList",
-      "Description": "Approved worker command from the pinned artifact; separate from the web command. No default is provided because the durable worker is delivered by Epic 4."
+      "Default": "python,-m,circular_app.worker",
+      "Description": "Durable worker command from the pinned artifact; separate from the web command."
     },
     "DbInstanceClass": {
       "Type": "String",
