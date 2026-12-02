@@ -34,7 +34,7 @@ class MigrationTests(unittest.TestCase):
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 versions = [(row[0], row[1]) for row in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
             self.assertTrue(REQUIRED_TABLES.issubset(tables))
-            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills"), (5, "workspace_memberships_and_audit_history"), (6, "durable_processing_jobs"), (7, "durable_job_request_fingerprints"), (8, "durable_job_retry_lineage"), (9, "evidence_safety_provenance"), (10, "processing_monitoring_alerts"), (11, "jira_sandbox_integration_revisions")])
+            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills"), (5, "workspace_memberships_and_audit_history"), (6, "durable_processing_jobs"), (7, "durable_job_request_fingerprints"), (8, "durable_job_retry_lineage"), (9, "evidence_safety_provenance"), (10, "processing_monitoring_alerts"), (11, "jira_sandbox_integration_revisions"), (12, "jira_dispatch_intents_and_outcomes")])
             self.assertTrue(store.schema_ready())
 
     def test_migration_retry_is_idempotent_and_legacy_rows_survive(self):
@@ -65,6 +65,28 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual((row["parser_version"], row["configuration_version"]), ("parser-v1", "processing-v1"))
             self.assertEqual(versions, CURRENT_SCHEMA_VERSION)
             self.assertEqual([(item["artifact_type"], item["size"]) for item in artifacts], [("source-original", 3), ("source-parsed", 4)])
+            self.assertTrue(store.schema_ready())
+
+    def test_v11_preview_backfill_repairs_incomplete_mapping_tables(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "partial-v11.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.execute(
+                    "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+                )
+                for migration in _dialect_migrations("sqlite")[:11]:
+                    for statement in migration.statements:
+                        if migration.version == 11 and any(marker in statement for marker in ("jira_mapping_revision", "jira_preview_snapshot")):
+                            continue
+                        db.execute(statement)
+                    db.execute("INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (migration.version, migration.name))
+                db.execute("INSERT INTO workspace_identity (singleton, key) VALUES (1, ?)", ("workspace-key",))
+            path.chmod(0o600)
+            store = Store(path)
+            with store.connect() as db:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+                self.assertIn("jira_mapping_revision", tables)
+                self.assertIn("jira_preview_snapshot", tables)
             self.assertTrue(store.schema_ready())
 
     def test_supported_upgrade_preserves_all_transactional_owner_records(self):

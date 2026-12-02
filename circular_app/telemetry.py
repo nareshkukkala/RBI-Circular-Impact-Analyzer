@@ -17,7 +17,8 @@ SAFE_FIELDS = frozenset({
     "measurement_error", "severity", "component", "metric", "observed_value", "threshold",
     "runbook_ref", "alert_key", "page_count", "scan_status", "manual_review", "draft_p50_seconds",
     "draft_p95_seconds", "retry_rate", "manual_review_rate", "integration_revision", "credential_version",
-    "mapping_revision", "snapshot_id", "assessment_revision", "story_count", "diagnostic_count", "eligible",
+    "mapping_revision", "snapshot_id", "preview_snapshot_id", "assessment_revision", "story_count", "diagnostic_count", "eligible",
+    "succeeded_count", "failed_count", "uncertain_count", "intent_id", "attempt_id",
 })
 
 

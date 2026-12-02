@@ -129,6 +129,15 @@ class JiraTests(unittest.TestCase):
         self.assertIn(self.marker, parse_qs(urlsplit(get.full_url).query)["jql"][0])
         self.assertNotIn(self.config.api_token, post.full_url)
 
+    def test_create_payload_sends_exact_preview_without_rebuilding_story(self):
+        opener = FakeOpener({"key": "PROJ-2"})
+        client = JiraClient(self.config, opener)
+        payload = {"fields": {"summary": "Approved summary", "labels": [self.marker], "customfield_123": "typed"}}
+        outcome = client.create_payload(payload, self.marker)
+        self.assertEqual(outcome.status, "created")
+        self.assertEqual(json.loads(opener.requests[0][0].data), payload)
+        self.assertEqual(urlsplit(opener.requests[0][0].full_url).path, "/rest/api/3/issue")
+
     def test_distinguishes_rejection_timeout_and_empty_search(self):
         def error(status):
             return HTTPError("https://example.atlassian.net/rest/api/3/issue",

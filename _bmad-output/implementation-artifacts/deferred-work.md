@@ -68,3 +68,9 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-3-3-enforce-isolation-across-application-and-background-access.md`
   summary: Bind background authorization-envelope issuance to an authenticated durable job submitter and worker boundary.
   evidence: Story 3.3 adds a non-durable envelope that revalidates current membership and explicitly defers durable queue/worker execution to Epic 4; the future queue must prevent callers from substituting an identity or operation in an unsigned envelope.
+- source_spec: `_bmad-output/implementation-artifacts/spec-5-3-dispatch-approved-stories-idempotently.md`
+  summary: Reconcile a claimed Jira attempt left without an outcome after a process crash or provider timeout.
+  evidence: Story 5.3 serializes and holds an in-flight claim, while the approved scope assigns uncertain-outcome reconciliation to Story 5.4; an operator reconciliation command is still required for outcome-less attempts.
+- source_spec: `_bmad-output/implementation-artifacts/spec-5-3-dispatch-approved-stories-idempotently.md`
+  summary: Surface durable dispatch outcomes in assessment history and route the new records into the Story 5.4 reconciliation UI.
+  evidence: Story 5.3 returns an immediate per-story result page and persists immutable outcome rows; the existing assessment `jira` history is the legacy path and Story 5.4 owns reconciliation of the new durable records.

@@ -347,7 +347,7 @@ class AssessmentWorkflowTests(unittest.TestCase):
         self.assertEqual(len(self.flow.history(self.record)), 1)
         self.assertEqual(self.flow.history(self.record, visible_days=30), [])
 
-    def test_jira_batch_retries_only_definite_failures(self):
+    def test_jira_batch_requires_snapshot_bound_dispatch(self):
         self.prepare_approved_story()
         self.act("story", "product", gap_id="1", title="Second", description="Exercise",
                  acceptance_criteria="Given a receipt\nThen retain it", owner="Payments",
@@ -369,13 +369,11 @@ class AssessmentWorkflowTests(unittest.TestCase):
                 return JiraOutcome("failed")
 
         client = Client()
-        self.flow.jira_batch(self.record, self.current()["revision"], "product", client)
-        results = self.flow.jira_batch(self.record, self.current()["revision"], "product", client)
-        self.assertEqual(client.calls, ["1-1", "1-2", "1-2"])
-        self.assertEqual(results["1"]["key"], "PAY-1")
-        self.assertEqual(results["2"]["key"], "PAY-2")
+        with self.assertRaisesRegex(IntakeError, "preview"):
+            self.flow.jira_batch(self.record, self.current()["revision"], "product", client)
+        self.assertEqual(client.calls, [])
 
-    def test_uncertain_jira_write_never_retries_on_empty_search(self):
+    def test_jira_create_requires_snapshot_bound_dispatch(self):
         self.prepare_approved_story()
 
         class Client:
@@ -393,12 +391,6 @@ class AssessmentWorkflowTests(unittest.TestCase):
                 return JiraOutcome("not_found")
 
         client = Client()
-
-        def jira(action):
-            return self.flow.jira(self.record, self.current()["revision"], "product", action, "1", client)
-
-        self.assertEqual(jira("jira_create")["status"], "uncertain")
-        self.assertEqual(jira("jira_reconcile")["status"], "uncertain")
-        with self.assertRaisesRegex(IntakeError, "dispatched"):
-            jira("jira_create")
-        self.assertEqual(client.calls, 1)
+        with self.assertRaisesRegex(IntakeError, "preview"):
+            self.flow.jira(self.record, self.current()["revision"], "product", "jira_create", "1", client)
+        self.assertEqual(client.calls, 0)

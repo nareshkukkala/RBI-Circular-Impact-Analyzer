@@ -451,7 +451,9 @@ def jira_controls(identifier, revision, csrf, attempts):
                           ("jira_reconcile", "Reconcile uncertain Jira outcome"),
                           ("jira_batch", "Dispatch approved batch and retry definite failures")):
         body += f'<details><summary>{label}</summary>' + form(
-            f"/assessments/{identifier}/{action}", csrf, label, [] if action == "jira_batch" else ["story*"], revision
+            f"/assessments/{identifier}/{action}", csrf, label,
+            (["snapshot*", "idempotency_key"] if action == "jira_batch" else
+             ["snapshot*", "story*", "idempotency_key"] if action == "jira_create" else ["story*"]), revision
         ) + "</details>"
     return body + "</section>"
 

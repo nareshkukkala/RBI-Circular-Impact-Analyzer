@@ -36,7 +36,8 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "catalog_revision", "pilot_observation", "artifact", "retention_run", "retention_event", "recovery_drill",
     "workspace_membership", "membership_audit",
     "durable_job", "durable_job_stage", "durable_job_audit",
-    "jira_integration_revision", "jira_integration_audit",
+    "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
+    "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
 })
 
 
@@ -785,14 +786,38 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         client = JiraClient(config)
                         expected = int(fields.get("revision", 0))
                         if action == "jira_batch":
-                            workflow.jira_batch(identifier, expected, actor, client,
-                                                identity=account.name, origin=origin, context=context)
-                            return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
+                            results = workflow.jira_batch(
+                                identifier, expected, actor, client, identity=account.name, origin=origin,
+                                context=context, snapshot_id=fields.get("snapshot"),
+                                idempotency_key=fields.get("idempotency_key") or request_marker,
+                                request_id=request_marker,
+                            )
+                            emit(logger, "jira.dispatch", action="batch", outcome="completed",
+                                 preview_snapshot_id=fields.get("snapshot"), story_count=len(results),
+                                 succeeded_count=sum(row.get("status") == "succeeded" for row in results.values()),
+                                 failed_count=sum(row.get("status") == "failed" for row in results.values()),
+                                 uncertain_count=sum(row.get("status") == "uncertain" for row in results.values()),
+                                 request_id=request_marker)
+                            return respond("200 OK", page("Jira dispatch results",
+                                f'<p>Snapshot <code>{escape(fields.get("snapshot", ""))}</code></p>'
+                                f'<pre>{escape(json.dumps(results, indent=2, sort_keys=True))}</pre>'
+                                f'<a href="/assessments/{identifier}">Back to assessment</a>', role=user_role))
                         result = workflow.jira(identifier, expected, actor, action,
-                                               fields.get("story", ""), client, identity=account.name, origin=origin, context=context)
+                                               fields.get("story", ""), client, identity=account.name, origin=origin, context=context,
+                                               snapshot_id=fields.get("snapshot") if action == "jira_create" else None,
+                                               idempotency_key=fields.get("idempotency_key") or request_marker if action == "jira_create" else None,
+                                               request_id=request_marker if action == "jira_create" else None)
                         if action == "jira_preview":
                             return respond("200 OK", page("Jira payload preview",
                                 f'<pre>{escape(json.dumps(result, indent=2))}</pre><a href="/assessments/{identifier}">Back</a>', role=user_role))
+                        if action == "jira_create":
+                            emit(logger, "jira.dispatch", action="story", outcome=result.get("status"),
+                                 preview_snapshot_id=fields.get("snapshot"), story_count=1,
+                                 succeeded_count=int(result.get("status") == "succeeded"),
+                                 failed_count=int(result.get("status") == "failed"),
+                                 uncertain_count=int(result.get("status") == "uncertain"),
+                                 intent_id=result.get("intent_id"), attempt_id=result.get("attempt_id"),
+                                 failure_code=result.get("failure_code"), request_id=request_marker)
                         return respond("303 See Other", extra=(("Location", f"/assessments/{identifier}"),))
                     if action == "dependency" and restricted and fields.get("linked_source"):
                         linked_id = fields["linked_source"]
@@ -859,7 +884,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                                    for row in active_stories(data)]
                         return respond("200 OK", csv_export(stories, export["mapping"]), "text/csv; charset=utf-8",
                                        extra=(("Content-Disposition", 'attachment; filename="stories.csv"'),))
-            except (IntakeError, ValueError) as exc:
+            except (IntakeError, JiraIntegrationError, ValueError) as exc:
                 records = workflow.history(identifier, context=context) if identifier else []
                 if records:
                     return respond("422 Unprocessable Entity", page("Assessment", workspace.detail(records, actor, csrf, str(exc)), role=user_role))

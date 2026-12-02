@@ -739,6 +739,12 @@ class JiraClient:
     def create(self, story, marker):
         """Attempt one write. An uncertain response must be reconciled before another write."""
         payload = self.preview(story, marker)
+        return self.create_payload(payload, marker)
+
+    def create_payload(self, payload, marker):
+        """Write an already previewed payload without changing provider semantics."""
+        if not MARKER.fullmatch(marker) or not isinstance(payload, dict):
+            return JiraOutcome("uncertain", message="Jira issue creation is unconfirmed. Reconcile before retrying.")
         try:
             return self._created(self._request("/rest/api/3/issue", payload).get("key"))
         except HTTPError as exc:
@@ -1382,3 +1388,362 @@ class JiraMappingService:
         if row is None:
             raise JiraIntegrationError("not_found", "The requested preview snapshot is unavailable.")
         return self._snapshot_with_staleness(self._decode_snapshot(row), current)
+
+
+class JiraDispatchService:
+    """Durable, workspace-scoped Jira creation intents and per-story outcomes."""
+
+    _KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+    _INTENT = re.compile(r"jintent_[a-f0-9]{32}\Z")
+    _ATTEMPT = re.compile(r"jattempt_[a-f0-9]{32}\Z")
+
+    def __init__(self, store, env=None, client_factory=JiraClient):
+        self.store = store
+        self.env = os.environ if env is None else env
+        self.client_factory = client_factory
+
+    def _product(self, context):
+        from .authorization import AuthorizationDenied, require_context
+
+        current = require_context(context, self.store, roles={"product"})
+        if current.role != "product" or current.entities is not None:
+            raise AuthorizationDenied("role_denied")
+        return current
+
+    @staticmethod
+    def _decode_json(value, default):
+        try:
+            decoded = json.loads(value or json.dumps(default))
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise JiraIntegrationError("corrupt_evidence", "The Jira dispatch evidence is unavailable.") from exc
+        if not isinstance(decoded, type(default)):
+            raise JiraIntegrationError("corrupt_evidence", "The Jira dispatch evidence is unavailable.")
+        return decoded
+
+    @staticmethod
+    def _safe_key(value):
+        return isinstance(value, str) and ISSUE_KEY.fullmatch(value)
+
+    def _state(self, db, snapshot_id, identifier, expected, story_id, context):
+        from .authorization import AuthorizationDenied
+        from .workflow import active_stories, decode
+
+        if not isinstance(snapshot_id, str) or not re.fullmatch(r"jprev_[a-f0-9]{32}", snapshot_id):
+            raise JiraIntegrationError("preview_required", "A current usable Jira mapping preview is required.")
+        try:
+            story_id = str(int(story_id))
+        except (TypeError, ValueError):
+            story_id = str(story_id or "")
+        snapshot_row = db.execute(
+            "SELECT * FROM jira_preview_snapshot WHERE workspace_key = ? AND snapshot_id = ?",
+            (self.store.workspace_key, snapshot_id),
+        ).fetchone()
+        if snapshot_row is None:
+            raise JiraIntegrationError("preview_required", "A current usable Jira mapping preview is required.")
+        snapshot = dict(snapshot_row)
+        snapshot["story_pins"] = self._decode_json(snapshot.get("story_pins"), [])
+        snapshot["payload"] = self._decode_json(snapshot.get("payload"), [])
+        snapshot["diagnostics"] = self._decode_json(snapshot.get("diagnostics"), [])
+        if not snapshot.get("eligible") or snapshot["diagnostics"]:
+            raise JiraIntegrationError("preview_ineligible", "The Jira mapping preview is not eligible for dispatch.")
+        target = db.execute(
+            "SELECT * FROM jira_integration_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+            (self.store.workspace_key,),
+        ).fetchone()
+        mapping = db.execute(
+            "SELECT * FROM jira_mapping_revision WHERE workspace_key = ? ORDER BY revision DESC LIMIT 1",
+            (self.store.workspace_key,),
+        ).fetchone()
+        assessment_row = db.execute(
+            "SELECT * FROM assessment_revision WHERE workspace_key = ? AND assessment = ? ORDER BY revision DESC LIMIT 1",
+            (self.store.workspace_key, identifier),
+        ).fetchone()
+        if (target is None or not bool(target["enabled"]) or target["validation_state"] != "valid"
+                or int(target["revision"]) != int(snapshot["target_revision"])
+                or mapping is None or int(mapping["revision"]) != int(snapshot["mapping_revision"])
+                or assessment_row is None or int(assessment_row["revision"]) != int(snapshot["assessment_revision"])
+                or int(snapshot["assessment"]) != int(identifier)
+                or int(expected) != int(snapshot["assessment_revision"])):
+            raise JiraIntegrationError("stale_input", "The Jira preview is stale; request a new preview.")
+        data = json.loads(assessment_row["payload"])
+        if not isinstance(data, dict) or not data.get("compliance") or not data.get("product_approval"):
+            raise JiraIntegrationError("approval_required", "Current Compliance and Product approvals are required.")
+        for approval in (data.get("compliance"), data.get("product_approval")):
+            approval_revision = approval.get("revision") if isinstance(approval, dict) else None
+            if (not isinstance(approval, dict) or isinstance(approval_revision, bool)
+                    or not isinstance(approval_revision, int)):
+                raise JiraIntegrationError("stale_input", "The approval pins are malformed; request a new preview.")
+        current = context
+        if not current.identity_ref.startswith("local:"):
+            membership = db.execute(
+                """SELECT * FROM workspace_membership
+                   WHERE workspace_key = ? AND identity_ref = ?
+                     AND (? IS NULL OR issuer = ?)
+                   ORDER BY version DESC LIMIT 1""",
+                (self.store.workspace_key, current.identity_ref, current.issuer, current.issuer),
+            ).fetchone()
+            if membership is None or not bool(membership["active"]):
+                raise AuthorizationDenied("role_denied")
+            if int(membership["version"]) != int(current.membership_version or 0):
+                raise JiraIntegrationError("access_changed", "Workspace access changed; review the handoff before dispatch.")
+            if membership["role"] != "product" or membership["grants"] is not None:
+                raise AuthorizationDenied("role_denied")
+        if current.membership_version is not None and snapshot.get("membership_version") != current.membership_version:
+            raise JiraIntegrationError("access_changed", "Workspace access changed; review the handoff before dispatch.")
+        stories = active_stories(data)
+        saved_pins = {
+            str(pin.get("story_id")): (pin.get("revision"), pin.get("digest"))
+            for pin in snapshot["story_pins"]
+        }
+        current_pins = {
+            str(story["id"]): (int(assessment_row["revision"]), JiraMappingService._story_digest(story))
+            for story in stories
+        }
+        if current_pins != saved_pins:
+            raise JiraIntegrationError("stale_input", "An approved story changed; request a new preview.")
+        story = next((item for item in stories if str(item.get("id")) == story_id), None)
+        if story is None:
+            raise JiraIntegrationError("stale_input", "The approved story is no longer active.")
+        snapshot_item = next((item for item in snapshot["payload"] if str(item.get("story_id")) == story_id), None)
+        if (not isinstance(snapshot_item, dict) or not MARKER.fullmatch(snapshot_item.get("marker", ""))
+                or not isinstance(snapshot_item.get("payload"), dict)):
+            raise JiraIntegrationError("corrupt_evidence", "The Jira preview evidence is unavailable.")
+        return {
+            "snapshot": snapshot, "target": target, "mapping": mapping, "assessment": assessment_row,
+            "data": data, "story": story, "story_id": story_id, "snapshot_item": snapshot_item,
+            "marker": snapshot_item["marker"], "context": current,
+        }
+
+    @staticmethod
+    def _fingerprint(state, snapshot_id, idempotency_key):
+        material = {
+            "workspace": state["target"]["workspace_key"], "snapshot": snapshot_id,
+            "target": state["snapshot"]["target_revision"], "mapping": state["snapshot"]["mapping_revision"],
+            "assessment": state["assessment"]["assessment"], "assessment_revision": state["assessment"]["revision"],
+            "story_id": state["story_id"], "story_digest": JiraMappingService._story_digest(state["story"]),
+            "marker": state["marker"], "idempotency_key": idempotency_key,
+        }
+        return sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    @staticmethod
+    def _row_result(intent, attempt, outcome, reused=False):
+        result = {
+            "story_id": intent["story_id"], "intent_id": intent["intent_id"],
+            "attempt_id": attempt["attempt_id"], "marker": intent["marker"],
+            "request_id": attempt["request_id"], "reused": bool(reused),
+        }
+        if outcome is None:
+            result.update(status="in_progress", issue_key=None, issue_url=None, failure_code="provider_in_progress")
+        else:
+            result.update(status=outcome["status"], issue_key=outcome["issue_key"],
+                          issue_url=outcome["issue_url"], failure_code=outcome["failure_code"])
+        return result
+
+    def _latest_attempt(self, db, intent_id):
+        return db.execute(
+            """SELECT a.*, o.status AS outcome_status, o.issue_key, o.issue_url, o.failure_code
+               FROM jira_dispatch_attempt AS a
+               LEFT JOIN jira_dispatch_outcome AS o ON o.attempt_id = a.attempt_id
+               WHERE a.intent_id = ? ORDER BY a.attempt_number DESC LIMIT 1""", (intent_id,)
+        ).fetchone()
+
+    def _claim(self, state, snapshot_id, idempotency_key, request_id, actor_ref):
+        fingerprint = self._fingerprint(state, snapshot_id, idempotency_key)
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            # Re-read every pin under the write lock. The caller's snapshot is
+            # only an input; it is never treated as authorization by itself.
+            state = self._state(db, snapshot_id, state["assessment"]["assessment"], state["assessment"]["revision"], state["story_id"], state["context"])
+            request = db.execute(
+                "SELECT a.*, o.status AS outcome_status, o.issue_key, o.issue_url, o.failure_code, i.* "
+                "FROM jira_dispatch_attempt AS a JOIN jira_creation_intent AS i ON i.intent_id = a.intent_id "
+                "LEFT JOIN jira_dispatch_outcome AS o ON o.attempt_id = a.attempt_id "
+                "WHERE a.workspace_key = ? AND a.idempotency_key = ?",
+                (self.store.workspace_key, idempotency_key),
+            ).fetchone()
+            if request is not None:
+                if request["request_fingerprint"] != fingerprint:
+                    raise JiraIntegrationError("idempotency_conflict", "The idempotency key is bound to a different dispatch request.")
+                intent = {key: request[key] for key in request.keys() if key in {
+                    "intent_id", "story_id", "marker"}}
+                attempt = {key: request[key] for key in request.keys() if key in {
+                    "attempt_id", "request_id"}}
+                outcome = None if request["outcome_status"] is None else {
+                    "status": request["outcome_status"], "issue_key": request["issue_key"],
+                    "issue_url": request["issue_url"], "failure_code": request["failure_code"],
+                }
+                return self._row_result(intent, attempt, outcome, reused=True)
+            prior = db.execute(
+                "SELECT * FROM jira_creation_intent WHERE workspace_key = ? AND assessment = ? AND story_id = ? ORDER BY id DESC LIMIT 1",
+                (self.store.workspace_key, state["assessment"]["assessment"], state["story_id"]),
+            ).fetchone()
+            target = state["target"]
+            if prior is not None:
+                same_pins = all(prior[name] == value for name, value in (
+                    ("target_revision", state["snapshot"]["target_revision"]),
+                    ("project_id", target["project_id"]), ("site", target["site"]),
+                    ("mapping_revision", state["snapshot"]["mapping_revision"]),
+                    ("assessment_revision", state["assessment"]["revision"]),
+                    ("story_revision", state["assessment"]["revision"]),
+                    ("story_digest", JiraMappingService._story_digest(state["story"])),
+                    ("marker", state["marker"]),
+                ))
+                if not same_pins:
+                    raise JiraIntegrationError("prior_intent_review", "A prior Jira handoff has changed pins and requires review.")
+                intent = prior
+            else:
+                material = f"{self.store.workspace_key}:{target['revision']}:{target['project_id']}:{state['assessment']['assessment']}:{state['story_id']}"
+                intent_id = "jintent_" + sha256(material.encode()).hexdigest()[:32]
+                db.execute(
+                    """INSERT INTO jira_creation_intent
+                       (intent_id, workspace_key, snapshot_id, target_revision, site, project_key, project_id,
+                        issue_type, issue_type_id, mapping_revision, assessment, assessment_revision, story_id,
+                        story_revision, story_digest, marker, compliance_approval_revision, product_approval_revision,
+                        membership_version, actor_ref)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (intent_id, self.store.workspace_key, snapshot_id, state["snapshot"]["target_revision"],
+                     target["site"], target["project_key"], target["project_id"], target["issue_type"],
+                     target["issue_type_id"], state["snapshot"]["mapping_revision"], state["assessment"]["assessment"],
+                     state["assessment"]["revision"], state["story_id"], state["assessment"]["revision"],
+                     JiraMappingService._story_digest(state["story"]), state["marker"],
+                     int(state["data"]["compliance"]["revision"]),
+                     int(state["data"]["product_approval"]["revision"]),
+                     state["context"].membership_version, actor_ref),
+                )
+                intent = db.execute("SELECT * FROM jira_creation_intent WHERE intent_id = ?", (intent_id,)).fetchone()
+            latest = self._latest_attempt(db, intent["intent_id"])
+            if latest is not None and latest["outcome_status"] in {"succeeded", "uncertain"}:
+                return self._row_result(
+                    intent, latest,
+                    {"status": latest["outcome_status"], "issue_key": latest["issue_key"],
+                     "issue_url": latest["issue_url"], "failure_code": latest["failure_code"]},
+                    reused=True,
+                )
+            if latest is not None and latest["outcome_status"] is None:
+                return self._row_result(intent, latest, None, reused=True)
+            attempt_number = int(latest["attempt_number"]) + 1 if latest is not None else 1
+            attempt_id = "jattempt_" + sha256(f"{intent['intent_id']}:{attempt_number}:{idempotency_key}".encode()).hexdigest()[:32]
+            db.execute(
+                """INSERT INTO jira_dispatch_attempt
+                   (attempt_id, intent_id, workspace_key, idempotency_key, request_fingerprint, request_id, actor_ref, attempt_number)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (attempt_id, intent["intent_id"], self.store.workspace_key, idempotency_key, fingerprint,
+                 request_id, actor_ref, attempt_number),
+            )
+            db.execute(
+                """INSERT INTO jira_dispatch_audit
+                   (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
+                   VALUES (?, ?, ?, ?, 'claimed', 'claimed', ?)""",
+                (self.store.workspace_key, intent["intent_id"], attempt_id, state["story_id"], request_id),
+            )
+            return {"claimed": True, "state": state, "intent": intent, "attempt_id": attempt_id,
+                    "request_id": request_id, "fingerprint": fingerprint}
+
+    def _record_outcome(self, claim, outcome):
+        state = claim["state"]
+        result = outcome if isinstance(outcome, JiraOutcome) else JiraOutcome("uncertain")
+        target = state["target"]
+        if result.status == "created" and self._safe_key(result.key) and str(result.key).startswith(target["project_key"] + "-"):
+            status, issue_key = "succeeded", result.key
+            issue_url, failure_code = f"{target['site'].rstrip('/')}/browse/{issue_key}", None
+        elif result.status == "failed":
+            status, issue_key, issue_url, failure_code = "failed", None, None, "provider_rejected"
+        else:
+            status, issue_key, issue_url, failure_code = "uncertain", None, None, "uncertain_provider_result"
+        with closing(self.store.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM jira_dispatch_outcome WHERE attempt_id = ?", (claim["attempt_id"],)
+            ).fetchone()
+            if existing is not None:
+                return self._row_result(claim["intent"],
+                                        {"attempt_id": claim["attempt_id"], "request_id": claim["request_id"]},
+                                        existing, reused=True)
+            db.execute(
+                """INSERT INTO jira_dispatch_outcome
+                   (attempt_id, workspace_key, status, issue_key, issue_url, failure_code)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (claim["attempt_id"], self.store.workspace_key, status, issue_key, issue_url, failure_code),
+            )
+            db.execute(
+                """INSERT INTO jira_dispatch_audit
+                   (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
+                   VALUES (?, ?, ?, ?, 'outcome_recorded', ?, ?)""",
+                (self.store.workspace_key, claim["intent"]["intent_id"], claim["attempt_id"],
+                 state["story_id"], failure_code or status, claim["request_id"]),
+            )
+            row = db.execute("SELECT * FROM jira_dispatch_outcome WHERE attempt_id = ?", (claim["attempt_id"],)).fetchone()
+        return self._row_result(claim["intent"],
+                                {"attempt_id": claim["attempt_id"], "request_id": claim["request_id"]}, row)
+
+    def dispatch_story(self, identifier, expected, story_id, snapshot_id, *, context=None, client=None,
+                       idempotency_key=None, request_id=None, origin=""):
+        current = self._product(context)
+        if not isinstance(idempotency_key, str) or not self._KEY.fullmatch(idempotency_key):
+            raise JiraIntegrationError("invalid_request", "A bounded idempotency key is required for Jira dispatch.")
+        if not isinstance(request_id, str) or not self._KEY.fullmatch(request_id):
+            request_id = current.request_id or idempotency_key
+        with closing(self.store.connect()) as db:
+            state = self._state(db, snapshot_id, identifier, expected, story_id, current)
+        if client is not None and not callable(getattr(client, "create_payload", None)):
+            raise JiraIntegrationError("unsupported_client", "The Jira dispatch client cannot write the approved payload.")
+        if client is not None and getattr(client, "config", None) is not None:
+            client_config = client.config
+            if ((getattr(client_config, "base_url", "") or "").rstrip("/") != state["target"]["site"].rstrip("/")
+                    or getattr(client_config, "project", None) != state["target"]["project_key"]
+                    or getattr(client_config, "issue_type", None) != state["target"]["issue_type"]):
+                raise JiraIntegrationError("target_mismatch", "The Jira client does not match the validated target.")
+        current = self._product(context)
+        state["context"] = current
+        claim = self._claim(state, snapshot_id, idempotency_key, request_id, current.identity_ref)
+        if not claim.get("claimed"):
+            return claim
+        target = claim["state"]["target"]
+        if client is None:
+            try:
+                mapping = self._decode_json(claim["state"]["mapping"]["mapping"], {})
+                required = self._decode_json(claim["state"]["mapping"]["required_fields"], [])
+                config = jira_config_from_provider(target["site"], target["project_key"], target["issue_type"],
+                                                   target["secret_reference"], self.env)
+                config = JiraConfig(config.base_url, config.email, config.api_token, config.project, config.issue_type,
+                                    required_fields=tuple(required), field_mapping=tuple(mapping.items()),
+                                    credential_version=config.credential_version, project_id=target["project_id"],
+                                    issue_type_id=target["issue_type_id"])
+                client = self.client_factory(config)
+            except (DeliveryError, JiraIntegrationError, KeyError, TypeError, ValueError):
+                return self._record_outcome(claim, JiraOutcome("failed"))
+        try:
+            payload = claim["state"]["snapshot_item"]["payload"]
+            outcome = client.create_payload(payload, claim["state"]["marker"])
+        except Exception:
+            outcome = JiraOutcome("uncertain")
+        return self._record_outcome(claim, outcome)
+
+    def dispatch_batch(self, identifier, expected, snapshot_id, stories, *, context=None, client=None,
+                       idempotency_key=None, request_id=None, origin=""):
+        if not isinstance(idempotency_key, str) or not self._KEY.fullmatch(idempotency_key):
+            raise JiraIntegrationError("invalid_request", "A bounded idempotency key is required for Jira dispatch.")
+        story_list = list(stories)
+        if not story_list:
+            raise JiraIntegrationError("preview_ineligible", "The Jira preview contains no approved stories for dispatch.")
+        with closing(self.store.connect()) as db:
+            self._state(db, snapshot_id, identifier, expected, str(story_list[0]["id"]), self._product(context))
+        results = {}
+        for story in story_list:
+            story_id = str(story["id"])
+            story_key = f"{idempotency_key}:{story_id}"
+            if len(story_key) > 64:
+                story_key = sha256(story_key.encode()).hexdigest()
+            try:
+                results[story_id] = self.dispatch_story(
+                    identifier, expected, story_id, snapshot_id, context=context, client=client,
+                    idempotency_key=story_key, request_id=request_id or story_key, origin=origin,
+                )
+            except JiraIntegrationError as exc:
+                results[story_id] = {
+                    "story_id": story_id, "intent_id": None, "attempt_id": None,
+                    "marker": None, "request_id": request_id or story_key,
+                    "reused": False, "status": "failed", "issue_key": None,
+                    "issue_url": None, "failure_code": exc.code,
+                }
+        return results

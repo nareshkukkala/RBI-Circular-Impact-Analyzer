@@ -33,6 +33,45 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 b"<html><body>RBI circular evidence words for a deterministic integration fixture.</body></html>",
             )
             Workflow(sqlite_store)
+            with sqlite_store.connect() as db, db:
+                db.execute(
+                    """INSERT INTO jira_creation_intent
+                       (intent_id, workspace_key, snapshot_id, target_revision, site, project_key, project_id,
+                        issue_type, issue_type_id, mapping_revision, assessment, assessment_revision, story_id,
+                        story_revision, story_digest, marker, compliance_approval_revision, product_approval_revision,
+                        actor_ref)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ("jintent_" + "a" * 32, sqlite_store.workspace_key, "jprev_" + "1" * 32, 1,
+                     "https://sandbox.atlassian.net", "PROJ", "10001", "Story", "10002", 1, 1, 1,
+                     "1-1", 1, "d" * 64, "rbi-" + "e" * 32, 1, 1, "local:product"),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_attempt
+                       (attempt_id, intent_id, workspace_key, idempotency_key, request_fingerprint, request_id,
+                        actor_ref, attempt_number)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ("jattempt_" + "b" * 32, "jintent_" + "a" * 32, sqlite_store.workspace_key,
+                     "pg-dispatch", "f" * 64, "pg-dispatch", "local:product", 1),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_outcome
+                       (attempt_id, workspace_key, status, issue_key, issue_url, failure_code)
+                       VALUES (?, ?, 'succeeded', ?, ?, NULL)""",
+                    ("jattempt_" + "b" * 32, sqlite_store.workspace_key, "PROJ-1",
+                     "https://sandbox.atlassian.net/browse/PROJ-1"),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_audit
+                       (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
+                       VALUES (?, ?, ?, ?, 'claimed', 'claimed', ?)""",
+                    (sqlite_store.workspace_key, "jintent_" + "a" * 32, "jattempt_" + "b" * 32, "1-1", "pg-dispatch"),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_audit
+                       (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
+                       VALUES (?, ?, ?, ?, 'outcome_recorded', 'succeeded', ?)""",
+                    (sqlite_store.workspace_key, "jintent_" + "a" * 32, "jattempt_" + "b" * 32, "1-1", "pg-dispatch"),
+                )
             Pilot(sqlite_store).record(
                 {"benchmark": "b", "segment": "s", "metric": "completion", "numerator": "1", "denominator": "1"},
                 "product",
@@ -45,6 +84,15 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             import_snapshot(snapshot, postgres.connect, "postgres", postgres.artifact_store)
             self.assertTrue(postgres.schema_ready())
             self.assertEqual(postgres.get(source_id)["digest"], sqlite_store.get(source_id)["digest"])
+            with postgres.connect() as db:
+                dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
+            self.assertEqual(tuple(dispatch), ("succeeded", "PROJ-1"))
+            db = postgres.connect()
+            try:
+                with self.assertRaises(Exception):
+                    db.execute("UPDATE jira_creation_intent SET marker = ?", ("rbi-" + "0" * 32,))
+            finally:
+                db.close()
 
             new_source_id, _ = postgres.save(
                 "https://rbi.org.in/b", "https://rbi.org.in/b", "RBI", "text/html",

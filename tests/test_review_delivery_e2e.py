@@ -4,6 +4,7 @@ from base64 import b64encode
 import csv
 from io import BytesIO, StringIO
 import json
+import os
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
@@ -38,6 +39,7 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
             self.account("Ravi", "compliance", "Payments"),
             self.account("Nita", "compliance", "Payments"),
             self.account("Dev", "product", "Payments"),
+            self.account("ProductAdmin", "product"),
             self.account("Mira", "audit", "Payments"),
             self.account("Other", "audit", "Other"),
         ]
@@ -254,7 +256,8 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
         self.assertEqual(self.request("Mira", "/catalog")[0], 404)
 
     def test_enabled_jira_route_previews_and_persists_outcome(self):
-        from circular_app.delivery import JiraConfig, JiraOutcome
+        from circular_app.authorization import AuthorizationContext
+        from circular_app.delivery import JiraConfig, JiraFieldMetadataResult, JiraIntegrationService, JiraOutcome, JiraValidationResult
 
         self.approve_scope()
         self.action("Dev", "story", gap_id="1", title="Route story", description="Exercise the route",
@@ -265,6 +268,8 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
         config = JiraConfig("https://example.atlassian.net", "dev@example.com", "fixture-secret", "PROJ", "Story")
 
         class FakeClient:
+            calls = []
+
             def __init__(self):
                 self.config = config
 
@@ -274,26 +279,67 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
             def create(self, _story, _marker):
                 return JiraOutcome("created", key="PROJ-1", url="https://example.atlassian.net/browse/PROJ-1")
 
+            def create_field_metadata(self):
+                return JiraFieldMetadataResult("valid", fields=())
+
+            def preview_diagnostics(self, story, marker, _field_metadata):
+                return {"fields": {"summary": story["title"], "labels": [marker]}}, []
+
+            def create_payload(self, _payload, _marker):
+                type(self).calls.append(True)
+                return JiraOutcome("created", key="PROJ-1")
+
+        class ValidClient:
+            def __init__(self, client_config):
+                self.config = client_config
+
+            def validate_target(self):
+                return JiraValidationResult(
+                    "valid", project_id="10001", project_key="PROJ", issue_type_id="10002",
+                    issue_type_name="Story", credential_version=self.config.credential_version,
+                    diagnostics=(), validated_at="2026-12-02T00:00:00Z",
+                )
+
         with patch.dict("os.environ", {
             "RBI_JIRA_ENABLED": "1", "RBI_JIRA_BASE_URL": config.base_url,
             "RBI_JIRA_EMAIL": config.email, "RBI_JIRA_API_TOKEN": config.api_token,
             "RBI_JIRA_PROJECT": config.project, "RBI_JIRA_ISSUE_TYPE": config.issue_type,
+            "RBI_JIRA_SANDBOX_ALLOWLIST": config.base_url,
+            "RBI_JIRA_SECRET_REFERENCE": "jira-secret-ref",
+            "RBI_JIRA_CREDENTIALS_JSON": json.dumps({"email": config.email, "api_token": config.api_token}),
+            "RBI_JIRA_CREDENTIAL_VERSION": "credential-v1",
             "RBI_WORKSPACE_URL": "https://workspace.example",
         }), patch("circular_app.delivery.JiraClient", return_value=FakeClient()):
-            status, _, preview = self.request("Dev", "/assessments/1/jira_preview", {
+            integration = JiraIntegrationService(self.store, dict(os.environ), ValidClient)
+            product_context = AuthorizationContext("local:ProductAdmin", "local", self.store.workspace_key, "product")
+            integration.save(config.base_url, config.project, config.issue_type, "jira-secret-ref", context=product_context)
+            integration.validate(context=product_context)
+            integration.enable(context=product_context)
+            status, _, preview = self.request("ProductAdmin", "/assessments/1/jira_preview", {
                 "token": self.token, "revision": str(self.revision), "story": "1",
             })
             self.assertEqual(status, 200)
             self.assertIn(b"Jira payload preview", preview)
-            status, headers, _ = self.request("Dev", "/assessments/1/jira_create", {
+            status, _, _ = self.request("ProductAdmin", "/assessments/1/jira_create", {
                 "token": self.token, "revision": str(self.revision), "story": "1",
             })
-            self.assertEqual((status, headers["Location"]), (303, "/assessments/1"))
+            self.assertEqual(status, 422)
+            status, _, mapping_preview = self.request("ProductAdmin", "/assessments/1/jira_mapping_preview", {
+                "token": self.token, "revision": str(self.revision),
+            })
+            self.assertEqual(status, 200, mapping_preview.decode(errors="replace"))
+            snapshot_id = re.search(rb"jprev_[a-f0-9]{32}", mapping_preview)[0].decode()
+            status, headers, create_body = self.request("ProductAdmin", "/assessments/1/jira_create", {
+                "token": self.token, "revision": str(self.revision), "story": "1",
+                "snapshot": snapshot_id, "idempotency_key": "route-dispatch-1",
+            })
+            self.assertEqual((status, headers.get("Location")), (303, "/assessments/1"), create_body.decode(errors="replace"))
         with self.store.connect() as db:
-            row = db.execute(
-                "SELECT payload FROM assessment_revision WHERE assessment=1 ORDER BY revision DESC LIMIT 1"
-            ).fetchone()
-        self.assertEqual(json.loads(row["payload"])["jira"]["1"]["status"], "created")
+            intent = db.execute("SELECT story_id, snapshot_id FROM jira_creation_intent").fetchone()
+            outcome = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
+        self.assertEqual(tuple(intent), ("1", snapshot_id))
+        self.assertEqual(tuple(outcome), ("succeeded", "PROJ-1"))
+        self.assertEqual(FakeClient.calls, [True])
 
     def test_audit_retention_is_enforced_at_http_boundary(self):
         self.approve_scope()

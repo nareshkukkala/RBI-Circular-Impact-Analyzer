@@ -24,6 +24,45 @@ class BackupTests(unittest.TestCase):
                 "https://rbi.org.in/backup", "https://rbi.org.in/backup", "RBI", "text/html",
                 b"<h1>Backup fixture</h1><p>Evidence words for ownership approval export recovery verification.</p>",
             )
+            with source.connect() as db, db:
+                db.execute(
+                    """INSERT INTO jira_creation_intent
+                       (intent_id, workspace_key, snapshot_id, target_revision, site, project_key, project_id,
+                        issue_type, issue_type_id, mapping_revision, assessment, assessment_revision, story_id,
+                        story_revision, story_digest, marker, compliance_approval_revision, product_approval_revision,
+                        actor_ref)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ("jintent_" + "a" * 32, source.workspace_key, "jprev_" + "1" * 32, 1,
+                     "https://sandbox.atlassian.net", "PROJ", "10001", "Story", "10002", 1, 1, 1,
+                     "1-1", 1, "d" * 64, "rbi-" + "e" * 32, 1, 1, "local:product"),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_attempt
+                       (attempt_id, intent_id, workspace_key, idempotency_key, request_fingerprint, request_id,
+                        actor_ref, attempt_number)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ("jattempt_" + "b" * 32, "jintent_" + "a" * 32, source.workspace_key,
+                     "backup-dispatch", "f" * 64, "backup-dispatch", "local:product", 1),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_outcome
+                       (attempt_id, workspace_key, status, issue_key, issue_url, failure_code)
+                       VALUES (?, ?, 'succeeded', ?, ?, NULL)""",
+                    ("jattempt_" + "b" * 32, source.workspace_key, "PROJ-1",
+                     "https://sandbox.atlassian.net/browse/PROJ-1"),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_audit
+                       (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
+                       VALUES (?, ?, ?, ?, 'claimed', 'claimed', ?)""",
+                    (source.workspace_key, "jintent_" + "a" * 32, "jattempt_" + "b" * 32, "1-1", "backup-dispatch"),
+                )
+                db.execute(
+                    """INSERT INTO jira_dispatch_audit
+                       (workspace_key, intent_id, attempt_id, story_id, event, code, request_id)
+                       VALUES (?, ?, ?, ?, 'outcome_recorded', 'succeeded', ?)""",
+                    (source.workspace_key, "jintent_" + "a" * 32, "jattempt_" + "b" * 32, "1-1", "backup-dispatch"),
+                )
             workflow = Workflow(source)
             memberships = MembershipStore(source)
             membership = memberships.add(
@@ -52,6 +91,8 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(manifest["table_counts"]["assessment_revision"], 1)
             self.assertEqual(manifest["table_counts"]["workspace_membership"], 4)
             self.assertEqual(manifest["table_counts"]["membership_audit"], 4)
+            self.assertEqual(manifest["table_counts"]["jira_creation_intent"], 1)
+            self.assertEqual(manifest["table_counts"]["jira_dispatch_outcome"], 1)
             self.assertEqual(manifest["assessments"][0]["source_id"], source_id)
             restore_root = root / "restore-target"
             restore_root.mkdir()
@@ -63,12 +104,14 @@ class BackupTests(unittest.TestCase):
                 drill = db.execute("SELECT status, integrity, rpo_seconds, rto_seconds, operator_action FROM recovery_drill").fetchone()
                 restored_membership = db.execute("SELECT identity_ref, role FROM workspace_membership WHERE id = ?", (membership.id,)).fetchone()
                 restored_history = db.execute("SELECT COUNT(*) FROM workspace_membership WHERE identity_ref = ?", (membership.identity_ref,)).fetchone()[0]
+                restored_dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
             self.assertEqual(tuple(source_row), (source_id, 1, source.get(source_id, context=context)["digest"]))
             self.assertEqual(drill["status"], "succeeded")
             self.assertEqual(drill["integrity"], 1)
             self.assertEqual(drill["operator_action"], "quarterly_restore_drill")
             self.assertEqual(tuple(restored_membership), (membership.identity_ref, "analyst"))
             self.assertEqual(restored_history, 4)
+            self.assertEqual(tuple(restored_dispatch), ("succeeded", "PROJ-1"))
             with target.connect() as db:
                 restored_row = db.execute("SELECT * FROM artifact WHERE source_id = ?", (source_id,)).fetchone()
             self.assertEqual(read_artifact(target.artifact_store, record_from_row(restored_row), ArtifactScope(target.workspace_key, "source-original", source_id=source_id)), original)

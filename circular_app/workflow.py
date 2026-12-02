@@ -276,9 +276,12 @@ class Workflow:
         return data
 
 
-    def jira_batch(self, identifier, expected, actor, client, identity=None, origin="", context=None):
+    def jira_batch(self, identifier, expected, actor, client, identity=None, origin="", context=None,
+                   snapshot_id=None, idempotency_key=None, request_id=None):
         if actor != "product":
             raise IntakeError("Only Product can create a Jira batch.")
+        if snapshot_id is None:
+            raise IntakeError("A current usable Jira mapping preview is required before dispatch.")
         history = self.history(identifier, context=context)
         if not history or history[0]["revision"] != expected:
             raise IntakeError("This assessment changed. Reload the current revision.")
@@ -286,20 +289,12 @@ class Workflow:
         approved = data["product_approval"]
         if not approved or not data["compliance"]:
             raise IntakeError("Current Product and Compliance approvals are required.")
-        results = {}
-        for story in active_stories(data):
-            key = str(story["id"])
-            latest = self.history(identifier, context=context)[0]
-            current = latest["data"]
-            if current["product_approval"] != approved or not current["compliance"]:
-                raise IntakeError("Approval changed during handoff. Earlier outcomes are saved.")
-            prior = current["jira"].get(key)
-            if prior and prior["status"] != "failed":
-                results[key] = prior
-                continue
-            results[key] = self.jira(identifier, latest["revision"], actor, "jira_create", key,
-                                     client, identity=identity, origin=origin, context=context)
-        return results
+        from .delivery import JiraDispatchService
+
+        return JiraDispatchService(self.store).dispatch_batch(
+            identifier, expected, snapshot_id, active_stories(data), context=context, client=client,
+            idempotency_key=idempotency_key, request_id=request_id, origin=origin,
+        )
 
     def jira_mapping_preview(self, identifier, expected, *, origin="", context=None, request_id=None):
         """Create a complete, immutable Jira mapping preview for the approved batch."""
@@ -314,11 +309,21 @@ class Workflow:
 
         return JiraMappingService(self.store).snapshot(snapshot_id, context=context)
 
-    def jira(self, identifier, expected, actor, action, target, client, identity=None, origin="", context=None):
+    def jira(self, identifier, expected, actor, action, target, client, identity=None, origin="", context=None,
+             snapshot_id=None, idempotency_key=None, request_id=None):
         from .delivery import correlation_marker
 
         if actor != "product":
             raise IntakeError("Only Product can start or reconcile a Jira handoff.")
+        if action == "jira_create" and snapshot_id is None:
+            raise IntakeError("A current usable Jira mapping preview is required before dispatch.")
+        if action == "jira_create" and snapshot_id is not None:
+            from .delivery import JiraDispatchService
+
+            return JiraDispatchService(self.store).dispatch_story(
+                identifier, expected, str(target), snapshot_id, context=context, client=client,
+                idempotency_key=idempotency_key, request_id=request_id, origin=origin,
+            )
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -380,6 +385,20 @@ class Workflow:
             }
             self.insert(db, identifier, latest["revision"] + 1, current, identity or actor, "Jira outcome recorded", self.workspace_key)
         return current["jira"][key]
+
+    def dispatch(self, identifier, expected, story_id, snapshot_id, client, *, context=None,
+                 idempotency_key=None, request_id=None, origin=""):
+        """Owner command for one snapshot-bound Jira story dispatch."""
+        return self.jira(identifier, expected, "product", "jira_create", str(story_id), client,
+                         context=context, snapshot_id=snapshot_id, idempotency_key=idempotency_key,
+                         request_id=request_id, origin=origin)
+
+    def dispatch_batch(self, identifier, expected, snapshot_id, client, *, context=None,
+                       idempotency_key=None, request_id=None, origin=""):
+        """Owner command for a snapshot-bound batch with independent outcomes."""
+        return self.jira_batch(identifier, expected, "product", client, context=context,
+                               snapshot_id=snapshot_id, idempotency_key=idempotency_key,
+                               request_id=request_id, origin=origin)
 
 
 def decode(row):

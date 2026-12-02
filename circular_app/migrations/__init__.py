@@ -5,13 +5,14 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 11
+CURRENT_SCHEMA_VERSION = 12
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
     "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit",
     "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry", "processing_alert",
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
+    "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -36,6 +37,10 @@ REQUIRED_COLUMNS = {
     "jira_integration_audit": {"id", "workspace_key", "integration_revision_id", "action", "outcome", "code", "actor_ref", "request_id", "created_at"},
     "jira_mapping_revision": {"id", "workspace_key", "revision", "mapping", "required_fields", "source", "actor_ref", "request_id", "created_at"},
     "jira_preview_snapshot": {"id", "workspace_key", "snapshot_id", "target_revision", "mapping_revision", "assessment", "assessment_revision", "story_pins", "payload", "diagnostics", "eligible", "actor_ref", "request_id", "membership_version", "created_at"},
+    "jira_creation_intent": {"id", "intent_id", "workspace_key", "snapshot_id", "target_revision", "site", "project_key", "project_id", "issue_type", "issue_type_id", "mapping_revision", "assessment", "assessment_revision", "story_id", "story_revision", "story_digest", "marker", "compliance_approval_revision", "product_approval_revision", "membership_version", "actor_ref", "created_at"},
+    "jira_dispatch_attempt": {"id", "attempt_id", "intent_id", "workspace_key", "idempotency_key", "request_fingerprint", "request_id", "actor_ref", "attempt_number", "created_at"},
+    "jira_dispatch_outcome": {"id", "attempt_id", "workspace_key", "status", "issue_key", "issue_url", "failure_code", "created_at"},
+    "jira_dispatch_audit": {"id", "workspace_key", "intent_id", "attempt_id", "story_id", "event", "code", "request_id", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -57,6 +62,10 @@ REQUIRED_INDEXES = {
     "jira_integration_audit": {"jira_integration_audit_workspace_idx"},
     "jira_mapping_revision": {"jira_mapping_revision_workspace_idx"},
     "jira_preview_snapshot": {"jira_preview_snapshot_workspace_idx", "jira_preview_snapshot_key_idx"},
+    "jira_creation_intent": {"jira_creation_intent_workspace_idx", "jira_creation_intent_story_idx", "jira_creation_intent_key_idx"},
+    "jira_dispatch_attempt": {"jira_dispatch_attempt_workspace_idx", "jira_dispatch_attempt_key_idx", "jira_dispatch_attempt_intent_idx"},
+    "jira_dispatch_outcome": {"jira_dispatch_outcome_attempt_idx"},
+    "jira_dispatch_audit": {"jira_dispatch_audit_workspace_idx", "jira_dispatch_audit_intent_idx"},
 }
 
 
@@ -633,6 +642,130 @@ POSTGRES_JIRA_INTEGRATION_MIGRATION = Migration(
 )
 
 
+SQLITE_JIRA_DISPATCH_MIGRATION = Migration(
+    12,
+    "jira_dispatch_intents_and_outcomes",
+    (
+        """CREATE TABLE IF NOT EXISTS jira_creation_intent (
+            id INTEGER PRIMARY KEY,
+            intent_id TEXT NOT NULL UNIQUE,
+            workspace_key TEXT NOT NULL,
+            snapshot_id TEXT NOT NULL,
+            target_revision INTEGER NOT NULL CHECK (target_revision >= 1),
+            site TEXT NOT NULL,
+            project_key TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            issue_type TEXT NOT NULL,
+            issue_type_id TEXT NOT NULL,
+            mapping_revision INTEGER NOT NULL CHECK (mapping_revision >= 1),
+            assessment INTEGER NOT NULL CHECK (assessment >= 1),
+            assessment_revision INTEGER NOT NULL CHECK (assessment_revision >= 1),
+            story_id TEXT NOT NULL,
+            story_revision INTEGER NOT NULL CHECK (story_revision >= 1),
+            story_digest TEXT NOT NULL,
+            marker TEXT NOT NULL,
+            compliance_approval_revision INTEGER NOT NULL CHECK (compliance_approval_revision >= 1),
+            product_approval_revision INTEGER NOT NULL CHECK (product_approval_revision >= 1),
+            membership_version INTEGER,
+            actor_ref TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, target_revision, project_id, assessment, story_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_creation_intent_workspace_idx ON jira_creation_intent(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS jira_creation_intent_story_idx ON jira_creation_intent(workspace_key, assessment, story_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS jira_creation_intent_key_idx ON jira_creation_intent(workspace_key, intent_id)",
+        """CREATE TABLE IF NOT EXISTS jira_dispatch_attempt (
+            id INTEGER PRIMARY KEY,
+            attempt_id TEXT NOT NULL UNIQUE,
+            intent_id TEXT NOT NULL REFERENCES jira_creation_intent(intent_id),
+            workspace_key TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            request_fingerprint TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            attempt_number INTEGER NOT NULL CHECK (attempt_number >= 1),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, idempotency_key),
+            UNIQUE (intent_id, attempt_number)
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_dispatch_attempt_workspace_idx ON jira_dispatch_attempt(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS jira_dispatch_attempt_key_idx ON jira_dispatch_attempt(workspace_key, idempotency_key)",
+        "CREATE INDEX IF NOT EXISTS jira_dispatch_attempt_intent_idx ON jira_dispatch_attempt(intent_id, attempt_number)",
+        """CREATE TABLE IF NOT EXISTS jira_dispatch_outcome (
+            id INTEGER PRIMARY KEY,
+            attempt_id TEXT NOT NULL UNIQUE REFERENCES jira_dispatch_attempt(attempt_id),
+            workspace_key TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'uncertain')),
+            issue_key TEXT,
+            issue_url TEXT,
+            failure_code TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_dispatch_outcome_attempt_idx ON jira_dispatch_outcome(workspace_key, attempt_id)",
+        """CREATE TABLE IF NOT EXISTS jira_dispatch_audit (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            intent_id TEXT NOT NULL REFERENCES jira_creation_intent(intent_id),
+            attempt_id TEXT REFERENCES jira_dispatch_attempt(attempt_id),
+            story_id TEXT NOT NULL,
+            event TEXT NOT NULL CHECK (event IN ('claimed', 'outcome_recorded')),
+            code TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS jira_dispatch_audit_workspace_idx ON jira_dispatch_audit(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS jira_dispatch_audit_intent_idx ON jira_dispatch_audit(intent_id, created_at)",
+        """CREATE TRIGGER IF NOT EXISTS jira_creation_intent_immutable_update
+           BEFORE UPDATE ON jira_creation_intent
+           BEGIN SELECT RAISE(ABORT, 'Jira creation intents are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_creation_intent_immutable_delete
+           BEFORE DELETE ON jira_creation_intent
+           BEGIN SELECT RAISE(ABORT, 'Jira creation intents are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_dispatch_attempt_immutable_update
+           BEFORE UPDATE ON jira_dispatch_attempt
+           BEGIN SELECT RAISE(ABORT, 'Jira dispatch attempts are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_dispatch_attempt_immutable_delete
+           BEFORE DELETE ON jira_dispatch_attempt
+           BEGIN SELECT RAISE(ABORT, 'Jira dispatch attempts are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_dispatch_outcome_immutable_update
+           BEFORE UPDATE ON jira_dispatch_outcome
+           BEGIN SELECT RAISE(ABORT, 'Jira dispatch outcomes are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_dispatch_outcome_immutable_delete
+           BEFORE DELETE ON jira_dispatch_outcome
+           BEGIN SELECT RAISE(ABORT, 'Jira dispatch outcomes are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_dispatch_audit_immutable_update
+           BEFORE UPDATE ON jira_dispatch_audit
+           BEGIN SELECT RAISE(ABORT, 'Jira dispatch audit is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS jira_dispatch_audit_immutable_delete
+           BEFORE DELETE ON jira_dispatch_audit
+           BEGIN SELECT RAISE(ABORT, 'Jira dispatch audit is immutable'); END""",
+    ),
+)
+
+
+POSTGRES_JIRA_DISPATCH_MIGRATION = Migration(
+    SQLITE_JIRA_DISPATCH_MIGRATION.version,
+    SQLITE_JIRA_DISPATCH_MIGRATION.name,
+    tuple(statement for statement in _postgresize(SQLITE_JIRA_DISPATCH_MIGRATION).statements
+          if not statement.startswith("CREATE TRIGGER")) + (
+        """CREATE OR REPLACE FUNCTION jira_dispatch_history_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'Jira dispatch history is immutable'; END; $$""",
+        """CREATE TRIGGER jira_creation_intent_immutable
+           BEFORE UPDATE OR DELETE ON jira_creation_intent
+           FOR EACH ROW EXECUTE FUNCTION jira_dispatch_history_immutable()""",
+        """CREATE TRIGGER jira_dispatch_attempt_immutable
+           BEFORE UPDATE OR DELETE ON jira_dispatch_attempt
+           FOR EACH ROW EXECUTE FUNCTION jira_dispatch_history_immutable()""",
+        """CREATE TRIGGER jira_dispatch_outcome_immutable
+           BEFORE UPDATE OR DELETE ON jira_dispatch_outcome
+           FOR EACH ROW EXECUTE FUNCTION jira_dispatch_history_immutable()""",
+        """CREATE TRIGGER jira_dispatch_audit_immutable
+           BEFORE UPDATE OR DELETE ON jira_dispatch_audit
+           FOR EACH ROW EXECUTE FUNCTION jira_dispatch_history_immutable()""",
+    ),
+)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -737,17 +870,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_JIRA_INTEGRATION_MIGRATION
+        return SQLITE_JIRA_DISPATCH_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_JIRA_INTEGRATION_MIGRATION
+        return POSTGRES_JIRA_DISPATCH_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 
@@ -781,7 +914,8 @@ def apply_migrations(connect, dialect="sqlite"):
             if _has_table(connection, dialect, "jira_mapping_revision") and not _has_column(connection, dialect, "jira_mapping_revision", "request_id"):
                 _execute(connection, "ALTER TABLE jira_mapping_revision ADD COLUMN request_id TEXT NOT NULL DEFAULT 'unknown'")
             preview_markers = ("jira_mapping_revision", "jira_preview_snapshot")
-            for statement in _dialect_migration(dialect).statements:
+            preview_migration = POSTGRES_JIRA_INTEGRATION_MIGRATION if dialect == "postgres" else SQLITE_JIRA_INTEGRATION_MIGRATION
+            for statement in preview_migration.statements:
                 if any(marker in statement for marker in preview_markers):
                     if dialect == "postgres" and statement.startswith("CREATE TRIGGER"):
                         match = re.match(r"CREATE TRIGGER ([A-Za-z_]+)", statement)
