@@ -7,6 +7,7 @@ from circular_app.evidence import (
     extract_dates,
     extract_references,
     propose,
+    resolve_anchor,
     validate_gap,
 )
 
@@ -53,6 +54,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(applicability({"entity": "Example Bank"}, candidate)["state"], "Needs review")
         self.assertEqual(applicability(profile, propose("The merchant must inform the PSP Bank.")[0])["state"], "Needs review")
         self.assertEqual(applicability(profile, propose("The PSP Bank must file the report unless exempt.")[0])["state"], "Needs review")
+
+    def test_anchor_identity_rejects_overlaps_and_keeps_pinned_text_offset(self):
+        ambiguous = resolve_anchor("aaa", "aa", "parse_" + "a" * 32)
+        self.assertFalse(ambiguous["valid"])
+        self.assertEqual(ambiguous["code"], "anchor_ambiguous")
+        resolved = resolve_anchor("prefix\n\nquote", "quote", "parse_" + "b" * 32)
+        self.assertTrue(resolved["valid"])
+        self.assertEqual(resolved["offset"], 8)
 
     def test_gap_and_verification_are_separate(self):
         validate_gap("Covered in baseline", "Page 2", "Test specification", "Same workflow")

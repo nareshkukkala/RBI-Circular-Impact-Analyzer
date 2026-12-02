@@ -21,10 +21,10 @@ TRANSFER_TABLES = (
     "workspace_membership", "membership_audit", "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry",
 )
 TRANSFER_COLUMNS = {
-    "source": ("id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"),
+    "source": ("id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "parse_result_id", "parse_result_digest", "parser_version", "configuration_version", "blocker_code", "imported_at"),
     "supplied_source_link": ("source_id", "url"),
     "workspace_identity": ("singleton", "key"),
-    "assessment_revision": ("assessment", "revision", "payload", "actor", "event", "created", "workspace_key", "idempotency_key"),
+    "assessment_revision": ("assessment", "revision", "payload", "actor", "event", "created", "workspace_key", "idempotency_key", "validation_state", "blocker_code", "parser_version", "model_version", "template_version", "configuration_version", "job_id", "run_id", "parse_result_id", "anchor_digest"),
     "catalog_revision": ("kind", "id", "version", "workspace_key", "payload", "original", "actor", "created"),
     "pilot_observation": ("id", "workspace_key", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "numerator", "denominator", "manual_seconds", "assisted_seconds", "source_pages", "baseline_pages", "actor", "recorded_at"),
     "artifact": ("id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at", "object_bytes"),
@@ -33,7 +33,7 @@ TRANSFER_COLUMNS = {
     "recovery_drill": ("id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"),
     "workspace_membership": ("id", "workspace_key", "identity_ref", "issuer", "role", "grants", "active", "version", "previous_id", "created_at", "updated_at", "actor_ref", "reason"),
     "membership_audit": ("id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"),
-    "durable_job": ("job_id", "workspace_key", "run_id", "parent_job_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"),
+    "durable_job": ("job_id", "workspace_key", "run_id", "parent_job_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "parse_result_id", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "validation_state", "blocker_code", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"),
     "durable_job_stage": ("job_id", "stage", "run_id", "ordinal", "status", "progress", "attempts", "retry_count", "created_at", "started_at", "completed_at", "failure_code", "outcome_code", "result_revision", "lease_owner", "lease_expires_at", "idempotency_key"),
     "durable_job_audit": ("id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"),
     "durable_job_retry": ("workspace_key", "request_key", "request_fingerprint", "prior_job_id", "result_job_id", "stage", "mode", "created_at"),
@@ -77,13 +77,33 @@ def _backfill_legacy_ownership(tables, workspace_key):
             else:
                 normalized.append(row)
         tables[table] = normalized
-    legacy_assessment = tuple(column for column in TRANSFER_COLUMNS["assessment_revision"] if column != "idempotency_key")
+    assessment_safety_fields = {
+        "validation_state", "blocker_code", "parser_version", "model_version", "template_version",
+        "configuration_version", "job_id", "run_id", "parse_result_id", "anchor_digest",
+    }
+    legacy_assessment = tuple(column for column in TRANSFER_COLUMNS["assessment_revision"]
+                              if column != "idempotency_key" and column not in assessment_safety_fields)
     tables["assessment_revision"] = [
         {**row, "idempotency_key": None} if isinstance(row, dict) and tuple(row) == legacy_assessment else row
         for row in tables["assessment_revision"]
     ]
-    legacy_job_v6 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column not in {"parent_job_id", "request_fingerprint"})
-    legacy_job_v7 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column != "parent_job_id")
+    legacy_assessment_v9 = tuple(column for column in TRANSFER_COLUMNS["assessment_revision"] if column not in assessment_safety_fields)
+    tables["assessment_revision"] = [
+        {**row, **{column: None for column in TRANSFER_COLUMNS["assessment_revision"] if column not in row}}
+        if isinstance(row, dict) and tuple(row) == legacy_assessment_v9 else row
+        for row in tables["assessment_revision"]
+    ]
+    legacy_source = tuple(column for column in TRANSFER_COLUMNS["source"] if column not in {
+        "parse_result_id", "parse_result_digest", "parser_version", "configuration_version", "blocker_code",
+    })
+    tables["source"] = [
+        {**row, **{column: None for column in TRANSFER_COLUMNS["source"] if column not in row}}
+        if isinstance(row, dict) and tuple(row) == legacy_source else row
+        for row in tables["source"]
+    ]
+    legacy_job_v6 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column not in {"parent_job_id", "request_fingerprint", "parse_result_id", "validation_state", "blocker_code"})
+    legacy_job_v7 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column not in {"parent_job_id", "parse_result_id", "validation_state", "blocker_code"})
+    legacy_job_v8 = tuple(column for column in TRANSFER_COLUMNS["durable_job"] if column not in {"parse_result_id", "validation_state", "blocker_code"})
     normalized_jobs = []
     for row in tables["durable_job"]:
         if isinstance(row, dict) and tuple(row) == legacy_job_v6:
@@ -93,6 +113,8 @@ def _backfill_legacy_ownership(tables, workspace_key):
             normalized_jobs.append({**row, "parent_job_id": None, "request_fingerprint": fingerprint})
         elif isinstance(row, dict) and tuple(row) == legacy_job_v7:
             normalized_jobs.append({**row, "parent_job_id": None})
+        elif isinstance(row, dict) and tuple(row) == legacy_job_v8:
+            normalized_jobs.append({**row, "parse_result_id": None, "validation_state": None, "blocker_code": None})
         else:
             normalized_jobs.append(row)
     tables["durable_job"] = normalized_jobs
@@ -175,9 +197,12 @@ def _validate_job_tables(tables, workspace_key):
                 or not isinstance(decoded["source_id"], int) or decoded["source_id"] < 1
                 or not isinstance(decoded["source_version"], int) or decoded["source_version"] < 1
                 or not isinstance(decoded["source_digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", decoded["source_digest"])
+                or (decoded["parse_result_id"] is not None and (not isinstance(decoded["parse_result_id"], str) or not re.fullmatch(r"parse_[a-f0-9]{32}", decoded["parse_result_id"])))
                 or (decoded["assessment"] is not None and (not isinstance(decoded["assessment"], int) or decoded["assessment"] < 1))
                 or (decoded["assessment"] is not None and (not isinstance(decoded["assessment_revision"], int) or decoded["assessment_revision"] < 1))
                 or any(not isinstance(decoded[field], str) or not safe_version.fullmatch(decoded[field]) for field in ("parser_version", "model_version", "template_version", "configuration_version"))
+                or (decoded["validation_state"] is not None and decoded["validation_state"] not in {"not_run", "valid", "blocked"})
+                or (decoded["blocker_code"] is not None and (not isinstance(decoded["blocker_code"], str) or not safe_key.fullmatch(decoded["blocker_code"])))
                 or not isinstance(decoded["progress"], int) or not 0 <= decoded["progress"] <= 100
                 or not isinstance(decoded["retry_count"], int) or not 0 <= decoded["retry_count"] <= 10
                 or not isinstance(decoded["max_retries"], int) or not 0 <= decoded["max_retries"] <= 10
@@ -432,8 +457,55 @@ def import_snapshot(snapshot_path, connect, dialect="sqlite", object_store=None)
                         json.loads(decoded["payload"])
                     except (TypeError, ValueError, UnicodeError) as exc:
                         raise MigrationError("transfer JSON payload is invalid") from exc
+                if table == "assessment_revision":
+                    safe_version = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
+                    safe_code = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+                    if (decoded["validation_state"] is not None
+                            and decoded["validation_state"] not in {"not_run", "valid", "blocked"}):
+                        raise MigrationError("transfer assessment validation state is invalid")
+                    if (decoded["blocker_code"] is not None
+                            and (not isinstance(decoded["blocker_code"], str) or not safe_code.fullmatch(decoded["blocker_code"]))):
+                        raise MigrationError("transfer assessment blocker is invalid")
+                    if any(value is not None and (not isinstance(value, str) or not safe_version.fullmatch(value))
+                           for value in (decoded["parser_version"], decoded["model_version"],
+                                         decoded["template_version"], decoded["configuration_version"])):
+                        raise MigrationError("transfer assessment provenance is invalid")
+                    if (decoded["parse_result_id"] is not None
+                            and (not isinstance(decoded["parse_result_id"], str)
+                                 or not re.fullmatch(r"parse_[a-f0-9]{32}", decoded["parse_result_id"]))):
+                        raise MigrationError("transfer assessment parse-result pin is invalid")
+                    if (decoded["anchor_digest"] is not None
+                            and (not isinstance(decoded["anchor_digest"], str)
+                                 or not re.fullmatch(r"[a-f0-9]{64}", decoded["anchor_digest"]))):
+                        raise MigrationError("transfer assessment anchor digest is invalid")
                 if table == "source" and (not isinstance(decoded["raw"], bytes) or not isinstance(decoded["digest"], str) or len(decoded["digest"]) != 64 or hashlib.sha256(decoded["raw"]).hexdigest() != decoded["digest"]):
                     raise MigrationError("transfer source evidence is invalid")
+                if table == "source":
+                    if decoded["parse_result_id"] is not None and (
+                            not isinstance(decoded["parse_result_id"], str)
+                            or not re.fullmatch(r"parse_[a-f0-9]{32}", decoded["parse_result_id"])
+                            or not isinstance(decoded["parse_result_digest"], str)
+                            or not re.fullmatch(r"[a-f0-9]{64}", decoded["parse_result_digest"])
+                            or not isinstance(decoded["parser_version"], str)
+                            or not isinstance(decoded["configuration_version"], str)):
+                        raise MigrationError("transfer parse-result provenance is invalid")
+                    if decoded["parse_result_id"] is not None:
+                        if not isinstance(decoded["body_text"], str):
+                            raise MigrationError("transfer parsed evidence is invalid")
+                        expected_parse_digest = hashlib.sha256(decoded["body_text"].encode("utf-8")).hexdigest()
+                        if decoded["parse_result_digest"] != expected_parse_digest:
+                            raise MigrationError("transfer parse-result digest is invalid")
+                        identity_material = json.dumps({
+                            "source_digest": decoded["digest"],
+                            "source_version": decoded["version"],
+                            "parse_digest": expected_parse_digest,
+                            "parse_status": decoded["parse_status"],
+                            "parser_version": decoded["parser_version"],
+                            "configuration_version": decoded["configuration_version"],
+                        }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                        expected_parse_id = f"parse_{hashlib.sha256(identity_material).hexdigest()[:32]}"
+                        if decoded["parse_result_id"] != expected_parse_id:
+                            raise MigrationError("transfer parse-result identity is invalid")
                 db_columns = DB_COLUMNS[table]
                 placeholders = ", ".join("?" for _ in db_columns)
                 quoted = ", ".join(f'"{column}"' for column in db_columns)

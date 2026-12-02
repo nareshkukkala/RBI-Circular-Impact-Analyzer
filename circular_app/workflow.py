@@ -4,10 +4,11 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 import re
 import json
+from hashlib import sha256
 from secrets import token_hex
 
 from .sources import IntakeError
-from .evidence import annexure_references
+from .evidence import EVIDENCE_BLOCKER_CODES, annexure_references
 from .authorization import require_context
 
 
@@ -22,6 +23,7 @@ def source_blockers(source):
     ):
         return []
     return [{"id": 1, "kind": "Source coverage", "value": "", "quote": "", "blocking": "yes",
+             "blocker_code": (source["blocker_code"] if "blocker_code" in source.keys() else None) or "source_coverage",
              "reason": status + ". Review source coverage before approving."}]
 
 
@@ -66,6 +68,7 @@ class Workflow:
         current = self._guard(current, entity=fields["entity"], roles={actor})
         payload = {
             "source_id": source_id, "source_version": source["version"], "source_digest": source["digest"],
+            "parse_result_id": source["parse_result_id"], "parse_result_digest": source["parse_result_digest"],
             "source_text": source["body_text"], "entity": fields["entity"], "product": fields["product"],
             "owner": fields["owner"], "classification": fields["classification"],
             "profile": fields.get("profile", ""), "baseline": fields["baseline"],
@@ -76,6 +79,8 @@ class Workflow:
             "dates": [], "gaps": [], "stories": [],
             "state": "Draft", "compliance": None, "product_approval": None,
             "exports": [], "jira": {}, "reviewer": "", "return_reason": "",
+            "validation_state": "not_run", "blocker_code": source["blocker_code"],
+            "proposal_provenance": [], "evidence_blockers": [],
         }
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -87,16 +92,25 @@ class Workflow:
 
     @staticmethod
     def insert(db, identifier, revision, data, actor, event, workspace_key=None, idempotency_key=None):
-        if idempotency_key:
-            db.execute(
-                "INSERT INTO assessment_revision (assessment,revision,payload,actor,event,workspace_key,idempotency_key) VALUES (?,?,?,?,?,?,?)",
-                (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key, idempotency_key),
-            )
-            return
-        db.execute(
-            "INSERT INTO assessment_revision (assessment,revision,payload,actor,event,workspace_key) VALUES (?,?,?,?,?,?)",
-            (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key),
+        runs = data.get("generation_runs") or []
+        latest = runs[-1] if runs and isinstance(runs[-1], dict) else {}
+        anchors = []
+        for row in (data.get("obligations") or []) + (data.get("post_approval_proposals") or []):
+            if isinstance(row, dict) and row.get("anchor_hash"):
+                anchors.append(row["anchor_hash"])
+        anchor_digest = sha256(json.dumps(sorted(anchors), separators=(",", ":")).encode()).hexdigest() if anchors else None
+        values = (
+            data.get("validation_state"), data.get("blocker_code"), latest.get("parser_version"),
+            latest.get("model_version"), latest.get("template_version") or (latest.get("templates") or [None])[0], latest.get("configuration_version"),
+            data.get("job_id"), data.get("run_id"), data.get("parse_result_id"), anchor_digest,
         )
+        columns = "assessment,revision,payload,actor,event,workspace_key,idempotency_key,validation_state,blocker_code,parser_version,model_version,template_version,configuration_version,job_id,run_id,parse_result_id,anchor_digest"
+        row_values = (identifier, revision, json.dumps(data, ensure_ascii=False), actor, event, workspace_key, idempotency_key, *values)
+        placeholders = ",".join("?" for _ in row_values)
+        if idempotency_key:
+            db.execute(f"INSERT INTO assessment_revision ({columns}) VALUES ({placeholders})", row_values)
+            return
+        db.execute(f"INSERT INTO assessment_revision ({columns}) VALUES ({placeholders})", row_values)
 
     def records(self, context=None):
         current = self._guard(context)
@@ -189,7 +203,15 @@ class Workflow:
             text = records[0]["data"]["source_text"]
             if not text:
                 raise IntakeError("Extract source text before proposing obligations.")
-            fields = {**fields, "candidates": generate_proposals(text)}
+            try:
+                fields = {**fields, "candidates": generate_proposals(text)}
+            except Exception as exc:
+                from .model_provider import ModelError
+                if not isinstance(exc, ModelError):
+                    raise
+                fields = {**fields, "candidates": [], "evidence_blocker": {
+                    "code": exc.code, "state": "blocked", "next_action": "manual_review",
+                }}
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
@@ -399,6 +421,11 @@ def linked_gap_ids(story):
 
 def blockers(data):
     issues = []
+    if data.get("validation_state") == "blocked" or data.get("blocker_code"):
+        issues.append("Evidence validation is blocked and requires manual review.")
+    if any(isinstance(row, dict) and row.get("validation_state") == "blocked"
+           for row in (data.get("obligations") or []) + (data.get("post_approval_proposals") or [])):
+        issues.append("A proposal has unresolved evidence validation.")
     active = [row for row in data["obligations"] if row["state"] != "Rejected"]
     if not active:
         issues.append("No reviewed obligations.")
@@ -417,7 +444,7 @@ def blockers(data):
 
 def apply(data, actor, action, fields, identity=None):
     identity = identity or actor
-    from .evidence import anchor_supported, applicability, extract_dates, extract_references, propose
+    from .evidence import anchor_supported, applicability, extract_dates, extract_references, propose, resolve_anchor
 
     allowed = {
         "generate": {"analyst"}, "generate_model": {"analyst"}, "revise": {"analyst"}, "repin": {"analyst"}, "obligation": {"analyst"}, "split": {"analyst"}, "merge": {"analyst"}, "disposition": {"compliance"},
@@ -455,12 +482,19 @@ def apply(data, actor, action, fields, identity=None):
         required(fields, "reason")
         source = fields["source"]
         data.update(source_id=source["id"], source_version=source["version"],
-                    source_digest=source["digest"], source_text=source["body_text"])
+                    source_digest=source["digest"], source_text=source["body_text"],
+                    parse_result_id=source["parse_result_id"], parse_result_digest=source["parse_result_digest"],
+                    validation_state="not_run", blocker_code=source["blocker_code"])
+        data["evidence_blockers"] = []
         data.pop("candidate_dates", None)
         data.pop("candidate_references", None)
         for row in data["obligations"]:
+            anchor = resolve_anchor(data["source_text"], row["quote"], data.get("parse_result_id"))
             row.update(state="Needs review", applicability="Needs review",
-                       anchor_valid=anchor_supported(data["source_text"], row["quote"]))
+                       anchor_valid=anchor["valid"], anchor_id=anchor["anchor_id"],
+                       anchor_hash=anchor["anchor_hash"], anchor_offset=anchor["offset"],
+                       parse_result_id=data.get("parse_result_id"),
+                       blocker_code=None if anchor["valid"] else anchor["code"])
         for row in data["dependencies"] + data["dates"]:
             if row["kind"] != "Internal":
                 row["blocking"] = "yes"
@@ -479,37 +513,132 @@ def apply(data, actor, action, fields, identity=None):
     elif action in {"generate", "generate_model"}:
         if not data["source_text"]:
             raise IntakeError("Extract source text before proposing obligations.")
+        for key in ("job_id", "run_id", "parser_version", "model_version", "template_version", "configuration_version", "parse_result_id"):
+            if fields.get(key) is not None:
+                if key == "parse_result_id" and fields[key] != data.get("parse_result_id"):
+                    raise IntakeError("The proposal parse-result pin is stale.", "stale_evidence")
+                data[key] = fields[key]
+        if fields.get("evidence_blocker"):
+            blocker = fields["evidence_blocker"]
+            supplied_code = blocker.get("code") if isinstance(blocker, dict) else None
+            code = supplied_code if supplied_code in EVIDENCE_BLOCKER_CODES else "evidence_malformed"
+            data.setdefault("evidence_blockers", []).append({
+                "code": code,
+                "state": "blocked", "next_action": "manual_review",
+                "source_id": data["source_id"], "source_version": data["source_version"],
+                "source_digest": data["source_digest"], "parse_result_id": data.get("parse_result_id"),
+                "timestamp": utc_stamp(),
+            })
+            data.update(validation_state="blocked", blocker_code=code, state="Draft")
+            data.setdefault("proposal_provenance", []).append({
+                "source_id": data["source_id"], "source_version": data["source_version"],
+                "source_digest": data["source_digest"], "parse_result_id": data.get("parse_result_id"),
+                "parser_version": fields.get("parser_version", "parser-v1"),
+                "model_version": fields.get("model_version", "extractive"),
+                "template_version": fields.get("template_version", "extractive-v1"),
+                "configuration_version": fields.get("configuration_version", "processing-v1"),
+                "job_id": data.get("job_id"), "run_id": data.get("run_id"),
+                "validation_state": "blocked", "blocker_code": code,
+            })
+            data.setdefault("generation_runs", []).append({
+                "source_id": data["source_id"], "source_version": data["source_version"],
+                "source_digest": data["source_digest"], "parse_result_id": data.get("parse_result_id"),
+                "parser_version": fields.get("parser_version", "parser-v1"),
+                "model_version": fields.get("model_version", "extractive"),
+                "template_version": fields.get("template_version", "extractive-v1"),
+                "configuration_version": fields.get("configuration_version", "processing-v1"),
+                "validation_state": "blocked", "blocker_code": code,
+                "count": 0, "timestamp": utc_stamp(),
+            })
+            return
         bucket = data.setdefault("post_approval_proposals", []) if data["compliance"] else data["obligations"]
         seen = {(row["quote"], row["action"]) for row in bucket}
         candidates = fields["candidates"] if action == "generate_model" else propose(data["source_text"])
+        validation = "valid"
+        blocker_code = None
+        safe_candidates = []
         for candidate in candidates:
-            key = candidate["quote"], candidate["action"]
+            if not isinstance(candidate, dict):
+                validation, blocker_code = "blocked", "evidence_malformed"
+                continue
+            key = candidate.get("quote", ""), candidate.get("action", "")
             if key not in seen:
+                quote, claim = key
+                if (not isinstance(quote, str) or not isinstance(claim, str)
+                        or len(quote) > 1500 or len(claim) > 1500 or not quote.strip() or not claim.strip()):
+                    validation, blocker_code = "blocked", "evidence_malformed"
+                    continue
+                anchor = resolve_anchor(data["source_text"], quote, data.get("parse_result_id"))
+                anchor_valid = anchor["valid"] and candidate.get("anchor_valid", True) is not False
+                if not anchor_valid:
+                    validation, blocker_code = "blocked", anchor["code"] or candidate.get("anchor_code") or "anchor_unresolved"
                 snapshot = data.get("profile_snapshot") or {}
                 facts = {**snapshot, "entity": data["entity"], "product": data["product"],
                          "classification": data["classification"], "role": snapshot.get("role") or data["profile"]}
                 result = applicability(facts, candidate)
-                append(bucket, {**candidate, "state": "Needs review", "origin": candidate.get("provider", "Extractive draft"),
-                                             "proposed_applicability": result["state"],
-                                             "applicability_rationale": result["rationale"], "profile_facts": result["facts"]})
+                safe = {key: candidate.get(key, "") for key in ("quote", "actor", "action", "condition", "exception", "date")}
+                safe.update({"state": "Needs review", "origin": candidate.get("provider", "Extractive draft"),
+                             "proposed_applicability": result["state"],
+                             "applicability_rationale": result["rationale"], "profile_facts": result["facts"],
+                             "validation_state": "valid" if anchor_valid else "blocked",
+                             "blocker_code": None if anchor_valid else (anchor["code"] or candidate.get("anchor_code") or "anchor_unresolved"),
+                             "anchor_valid": anchor_valid, "anchor_id": anchor["anchor_id"] if anchor_valid else None,
+                             "anchor_hash": anchor["anchor_hash"], "anchor_offset": anchor["offset"] if anchor_valid else None,
+                             "parse_result_id": data.get("parse_result_id"),
+                             "provider": candidate.get("provider", "Extractive"),
+                             "model": candidate.get("model", ""),
+                             "template_version": candidate.get("template_version", "extractive-v1")})
+                append(bucket, safe)
+                safe_candidates.append(safe)
                 seen.add(key)
+        if validation == "blocked":
+            data.setdefault("evidence_blockers", []).append({
+                "code": blocker_code or "evidence_malformed", "state": "blocked",
+                "next_action": "manual_review", "source_id": data["source_id"],
+                "source_version": data["source_version"], "source_digest": data["source_digest"],
+                "parse_result_id": data.get("parse_result_id"), "timestamp": utc_stamp(),
+            })
+        data["validation_state"] = validation
+        data["blocker_code"] = blocker_code
+        configuration_version = fields.get("configuration_version", "processing-v1")
+        data.setdefault("proposal_provenance", []).append({
+            "source_id": data["source_id"], "source_version": data["source_version"],
+            "source_digest": data["source_digest"], "parse_result_id": data.get("parse_result_id"),
+            "parser_version": fields.get("parser_version", "parser-v1"),
+            "model_version": fields.get("model_version", "extractive"),
+            "template_version": fields.get("template_version", "extractive-v1"),
+            "configuration_version": configuration_version,
+            "job_id": data.get("job_id"), "run_id": data.get("run_id"),
+            "validation_state": validation, "blocker_code": blocker_code,
+        })
         data.setdefault("generation_runs", []).append({
             "source_id": data["source_id"], "source_version": data["source_version"],
+            "source_digest": data["source_digest"], "parse_result_id": data.get("parse_result_id"),
+            "parser_version": fields.get("parser_version", "parser-v1"),
+            "model_version": fields.get("model_version", "extractive"),
+            "configuration_version": configuration_version,
+            "template_version": fields.get("template_version", "extractive-v1"),
             "baseline": (data.get("baseline_snapshot") or {}).get("version"),
-            "providers": list(dict.fromkeys(candidate.get("provider", "Extractive") for candidate in candidates)),
-            "models": list(dict.fromkeys(candidate.get("model", "") for candidate in candidates)),
-            "templates": list(dict.fromkeys(candidate.get("template_version", "extractive-v1") for candidate in candidates)),
-            "count": len(candidates), "timestamp": utc_stamp(),
+            "providers": list(dict.fromkeys(row.get("provider", "Extractive") for row in safe_candidates)),
+            "models": list(dict.fromkeys(row.get("model", "") for row in safe_candidates)),
+            "template_version": fields.get("template_version", "extractive-v1"),
+            "templates": list(dict.fromkeys(row.get("template_version", "extractive-v1") for row in safe_candidates)),
+            "validation_state": validation, "blocker_code": blocker_code,
+            "anchor_digest": sha256(json.dumps(sorted(row.get("anchor_hash") for row in safe_candidates if row.get("anchor_hash")), separators=(",", ":")).encode()).hexdigest() if safe_candidates else None,
+            "count": len(safe_candidates), "timestamp": utc_stamp(),
         })
         data["candidate_dates"] = extract_dates(data["source_text"])
         data["candidate_references"] = extract_references(data["source_text"])
     elif action == "obligation":
         required(fields, "quote", "action")
-        if not anchor_supported(data["source_text"], fields["quote"]):
-            raise IntakeError("The quotation does not match the pinned source text.")
+        anchor = resolve_anchor(data["source_text"], fields["quote"], data.get("parse_result_id"))
+        if not anchor["valid"]:
+            raise IntakeError("The quotation does not match the pinned source text.", anchor["code"])
         row = {
             **{key: fields.get(key, "") for key in ("quote", "actor", "action", "locator", "condition", "exception")},
             "state": "Needs review", "origin": "Analyst draft", "applicability": "Needs review",
+            "anchor_valid": True, "anchor_id": anchor["anchor_id"], "anchor_hash": anchor["anchor_hash"],
+            "anchor_offset": anchor["offset"], "parse_result_id": data.get("parse_result_id"),
         }
         if fields.get("target"):
             item(data["obligations"], fields["target"]).update(row, anchor_valid=True, evidence_issue="")
@@ -530,16 +659,23 @@ def apply(data, actor, action, fields, identity=None):
         claims = [(fields["quote"], fields["claim"])]
         if action == "split":
             claims.append((fields["second_quote"], fields["second_claim"]))
-        if any(not anchor_supported(data["source_text"], quote) for quote, _ in claims):
-            raise IntakeError("Every new quotation must match the pinned source.")
+        resolved_claims = []
+        for quote, claim in claims:
+            anchor = resolve_anchor(data["source_text"], quote, data.get("parse_result_id"))
+            if not anchor["valid"]:
+                raise IntakeError("Every new quotation must match the pinned source.", anchor["code"])
+            resolved_claims.append((quote, claim, anchor))
         for row in originals:
             if row["state"] == "Rejected":
                 raise IntakeError("Choose active obligations.")
             row["state"] = "Rejected"
             row["reason"] = f"Superseded by analyst {action}"
-        for quote, claim in claims:
+        for quote, claim, anchor in resolved_claims:
             append(data["obligations"], {"quote": quote, "action": claim, "origin": f"Analyst {action}",
-                                          "state": "Needs review", "applicability": "Needs review"})
+                                          "state": "Needs review", "applicability": "Needs review",
+                                          "anchor_valid": True, "anchor_id": anchor["anchor_id"],
+                                          "anchor_hash": anchor["anchor_hash"], "anchor_offset": anchor["offset"],
+                                          "parse_result_id": data.get("parse_result_id")})
     elif action == "triage":
         required(fields, "target", "reason")
         target = item(data["obligations"], fields["target"])
@@ -558,9 +694,11 @@ def apply(data, actor, action, fields, identity=None):
             "Applicable", "Conditionally applicable", "Not applicable", "Needs review"
         }:
             raise IntakeError("Choose a valid review disposition.")
-        if state == "Confirmed" and (target.get("anchor_valid") is False
-                                     or not anchor_supported(data["source_text"], target["quote"])):
-            raise IntakeError("Resolve the quotation against the pinned source first.")
+        anchor = resolve_anchor(data["source_text"], target.get("quote", ""), data.get("parse_result_id"))
+        if state == "Confirmed" and (target.get("anchor_valid") is False or not anchor["valid"]
+                                     or (target.get("parse_result_id") and target.get("parse_result_id") != data.get("parse_result_id"))
+                                     or (target.get("anchor_id") and target.get("anchor_id") != anchor["anchor_id"])):
+            raise IntakeError("Resolve the quotation against the pinned source first.", anchor["code"] or "stale_evidence")
         target.update(state=state, applicability=applicability, reason=fields["reason"], reviewer=identity)
     elif action in {"dependency", "date"}:
         required(fields, "kind", "reason")

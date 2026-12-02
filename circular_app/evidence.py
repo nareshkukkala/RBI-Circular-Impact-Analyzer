@@ -10,6 +10,10 @@ GAP_CLASSIFICATIONS = (
     "Conflicts with baseline", "Insufficient evidence", "Not applicable",
 )
 EVIDENCE_STATES = ("Unverified", "Evidence under review", "Verified")
+EVIDENCE_BLOCKER_CODES = frozenset({
+    "unsafe_evidence", "evidence_unavailable", "evidence_malformed", "unsupported_evidence",
+    "payload_too_large", "anchor_unresolved", "anchor_ambiguous", "stale_evidence",
+})
 
 _PAGE = re.compile(
     r"(?m)^Page (\d+) — (?:OCR \(verify against original\)|Extracted text|"
@@ -46,9 +50,69 @@ def _fold(text):
     return " ".join(text.split()).casefold()
 
 
+def _normalized_with_offsets(text):
+    """Normalize whitespace while retaining offsets into the pinned text."""
+    normalized = []
+    offsets = []
+    pending_space = False
+    for index, char in enumerate(text):
+        if char.isspace():
+            if normalized:
+                pending_space = True
+            continue
+        if pending_space:
+            normalized.append(" ")
+            offsets.append(index)
+            pending_space = False
+        normalized.append(char)
+        offsets.append(index)
+    return "".join(normalized), offsets
+
+
 def anchor_supported(text, quote):
     """Check literal text linkage. This says nothing about the claim's meaning."""
-    return bool(quote.strip()) and " ".join(quote.split()) in " ".join(text.split())
+    return resolve_anchor(text, quote)["valid"]
+
+
+def resolve_anchor(text, quote, parse_result_id=None):
+    """Resolve one exact, unique quote against one pinned parse result.
+
+    The returned identity contains no source text. It is safe to persist and
+    changes whenever the parse-result pin or quote changes.
+    """
+    if not isinstance(text, str) or not isinstance(quote, str) or not quote.strip():
+        return {"valid": False, "code": "anchor_unresolved", "anchor_id": None,
+                "anchor_hash": None, "offset": None, "length": 0, "occurrences": 0}
+    normalized_text, offsets = _normalized_with_offsets(text)
+    normalized_quote = " ".join(quote.split())
+    if not normalized_quote:
+        return {"valid": False, "code": "anchor_unresolved", "anchor_id": None,
+                "anchor_hash": None, "offset": None, "length": 0, "occurrences": 0}
+    occurrences = []
+    start = 0
+    while True:
+        found = normalized_text.find(normalized_quote, start)
+        if found < 0:
+            break
+        occurrences.append(found)
+        start = found + 1
+    anchor_hash = sha256(normalized_quote.encode("utf-8")).hexdigest()
+    if not occurrences:
+        code = "anchor_unresolved"
+        offset = None
+        anchor_id = None
+    elif len(occurrences) != 1:
+        code = "anchor_ambiguous"
+        offset = None
+        anchor_id = None
+    else:
+        code = ""
+        offset = offsets[occurrences[0]]
+        material = f"{parse_result_id or 'unbound'}:{anchor_hash}:{offset}:{len(normalized_quote)}"
+        anchor_id = f"anchor_{sha256(material.encode('utf-8')).hexdigest()[:32]}"
+    return {"valid": len(occurrences) == 1, "code": code, "anchor_id": anchor_id,
+            "anchor_hash": anchor_hash, "offset": offset, "length": len(normalized_quote),
+            "occurrences": len(occurrences)}
 
 
 def _segments(text):

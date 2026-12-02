@@ -25,6 +25,7 @@ STAGES = ("extraction", "ocr", "model_proposal")
 STAGE_ALIASES = {"extract": "extraction", "pdf_extract": "extraction", "model": "model_proposal", "proposal": "model_proposal"}
 JOB_ID = re.compile(r"job_[a-f0-9]{32}\Z")
 RUN_ID = re.compile(r"run_[a-f0-9]{32}\Z")
+PARSE_RESULT_ID = re.compile(r"parse_[a-f0-9]{32}\Z")
 KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z")
 RETRY_FAILURES = frozenset({"queue_publication_failed", "stage_failed", "provider_in_progress"})
@@ -148,6 +149,8 @@ def _safe_status(row, stages, next_run_id=None):
         "completed_at": _stamp(row["completed_at"]) if row["completed_at"] is not None else None,
         "failure_code": row["failure_code"],
         "outcome": row["outcome_code"],
+        "validation_state": row["validation_state"],
+        "blocker_code": row["blocker_code"],
         "retry_count": int(row["retry_count"]),
         "next_action": row["next_action"],
         "stages": [
@@ -220,7 +223,7 @@ class DurableJobService:
                source_version=None, source_digest=None, idempotency_key=None, entity=None,
                profile_snapshot=None, baseline_snapshot=None, parser_version=None,
                model_version=None, template_version=None, configuration_version=None,
-               max_retries=3, correlation_id=None):
+               parse_result_id=None, max_retries=3, correlation_id=None):
         stage = _stage(stage)
         if not isinstance(idempotency_key, str) or not KEY.fullmatch(idempotency_key):
             raise JobError("A bounded idempotency key is required.", "invalid_idempotency_key")
@@ -248,12 +251,16 @@ class DurableJobService:
         if stage == "model_proposal" and current.role != "analyst":
             raise AuthorizationDenied("role_denied")
         with closing(self.store.connect()) as db:
-            source = db.execute("SELECT id, version, digest FROM source WHERE workspace_key=? AND id=?", (self.store.workspace_key, source_id)).fetchone()
+            source = db.execute("SELECT id, version, digest, parse_result_id FROM source WHERE workspace_key=? AND id=?", (self.store.workspace_key, source_id)).fetchone()
             if not source:
                 raise JobError(code="stale_input")
             if source_version is not None and int(source_version) != int(source["version"]):
                 raise JobError(code="stale_input")
             if source_digest is not None and source_digest != source["digest"]:
+                raise JobError(code="stale_input")
+            if parse_result_id is not None and (not isinstance(parse_result_id, str) or not PARSE_RESULT_ID.fullmatch(parse_result_id)):
+                raise JobError(code="stale_input")
+            if parse_result_id is not None and parse_result_id != source["parse_result_id"]:
                 raise JobError(code="stale_input")
             assessment_row = None
             assessment_data = None
@@ -268,7 +275,8 @@ class DurableJobService:
                     raise JobError(code="stale_input")
                 assessment_data = _decoded(assessment_row["payload"], dict)
                 if (assessment_data.get("source_id") != source_id or assessment_data.get("source_version") != source["version"]
-                        or assessment_data.get("source_digest") != source["digest"]):
+                        or assessment_data.get("source_digest") != source["digest"]
+                        or assessment_data.get("parse_result_id") != source["parse_result_id"]):
                     raise JobError(code="stale_input")
                 entity = entity or assessment_data.get("entity")
                 if not current.permits(entity):
@@ -286,10 +294,13 @@ class DurableJobService:
             configuration_version = _version(configuration_version, self.env.get("RBI_PROCESS_CONFIGURATION_VERSION", "processing-v1"))
             if stage == "model_proposal" and assessment is None:
                 raise JobError("Model proposals require a pinned assessment revision.", "stale_input")
+            if stage == "model_proposal" and source["parse_result_id"] is None:
+                raise JobError("Model proposals require a pinned parse result.", "stale_input")
             if not isinstance(profile_snapshot, (dict, type(None))) or not isinstance(baseline_snapshot, (dict, type(None))):
                 raise JobError(code="stale_input")
             fingerprint = self._fingerprint(
                 stage=stage, source_id=source_id, source_version=source["version"], source_digest=source["digest"],
+                parse_result_id=source["parse_result_id"],
                 assessment=assessment, assessment_revision=assessment_revision, entity=entity,
                 profile_snapshot=profile_snapshot, baseline_snapshot=baseline_snapshot,
                 parser_version=parser_version, model_version=model_version,
@@ -324,14 +335,14 @@ class DurableJobService:
                         created = True
                         db.execute(
                             """INSERT INTO durable_job
-                               (job_id,workspace_key,run_id,parent_job_id,idempotency_key,request_fingerprint,envelope,entity,stage,source_id,source_version,source_digest,
+                               (job_id,workspace_key,run_id,parent_job_id,idempotency_key,request_fingerprint,envelope,entity,stage,source_id,source_version,source_digest,parse_result_id,
                                 assessment,assessment_revision,profile_snapshot,baseline_snapshot,parser_version,model_version,template_version,
-                                configuration_version,status,current_stage,progress,retry_count,max_retries,created_at,queued_at,next_action,correlation_id)
-                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                configuration_version,validation_state,blocker_code,status,current_stage,progress,retry_count,max_retries,created_at,queued_at,next_action,correlation_id)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (job_id, self.store.workspace_key, run_id, None, idempotency_key, fingerprint, _json(envelope), entity, stage,
-                             source_id, source["version"], source["digest"], assessment, assessment_revision,
+                             source_id, source["version"], source["digest"], source["parse_result_id"], assessment, assessment_revision,
                              _json(profile_snapshot), _json(baseline_snapshot), parser_version, model_version, template_version,
-                             configuration_version, "queued", stage, 0, 0, max_retries, now, now, "worker_execution", correlation_id or current.request_id or token_hex(8)),
+                             configuration_version, "not_run", None, "queued", stage, 0, 0, max_retries, now, now, "worker_execution", correlation_id or current.request_id or token_hex(8)),
                         )
                         stage_key = f"{job_id}:{stage}:{run_id}"
                         db.execute(
@@ -394,6 +405,7 @@ class DurableJobService:
 
     def retry(self, job_id, context=None, *, idempotency_key=None, stage=None,
               assessment_revision=None, source_version=None, source_digest=None,
+              parse_result_id=None,
               parser_version=None, model_version=None, template_version=None,
               configuration_version=None, correlation_id=None):
         """Authorize and queue one failed-stage retry without mutating prior history."""
@@ -411,6 +423,9 @@ class DurableJobService:
             raise JobError(code="stale_input")
         if source_digest is not None and (not isinstance(source_digest, str)
                                           or not re.fullmatch(r"[a-f0-9]{64}", source_digest)):
+            raise JobError(code="stale_input")
+        if parse_result_id is not None and (not isinstance(parse_result_id, str)
+                                            or not PARSE_RESULT_ID.fullmatch(parse_result_id)):
             raise JobError(code="stale_input")
         with closing(self.store.connect()) as db:
             row = db.execute(
@@ -440,6 +455,7 @@ class DurableJobService:
                 assessment_revision=assessment_revision,
                 source_version=source_version,
                 source_digest=source_digest,
+                parse_result_id=parse_result_id,
                 parser_version=parser_version,
                 model_version=model_version,
                 template_version=template_version,
@@ -522,7 +538,7 @@ class DurableJobService:
                                 correlation_id=replay_publish["correlation_id"])
                 return self.status(replay_job_id, current), True
             current_source = db.execute(
-                "SELECT id, version, digest FROM source WHERE workspace_key=? AND id=?",
+                "SELECT id, version, digest, parse_result_id FROM source WHERE workspace_key=? AND id=?",
                 (self.store.workspace_key, row["source_id"]),
             ).fetchone()
             if not current_source:
@@ -530,14 +546,18 @@ class DurableJobService:
             source_changed = (
                 current_source["version"] != row["source_version"]
                 or current_source["digest"] != row["source_digest"]
+                or current_source["parse_result_id"] != row["parse_result_id"]
             )
             if source_changed:
-                if source_version is None or source_digest is None:
+                if (source_version is None or source_digest is None
+                        or (current_source["parse_result_id"] != row["parse_result_id"] and parse_result_id is None)):
                     raise JobError(code="stale_input")
-                if source_version != current_source["version"] or source_digest != current_source["digest"]:
+                if (source_version != current_source["version"] or source_digest != current_source["digest"]
+                        or (parse_result_id is not None and parse_result_id != current_source["parse_result_id"])):
                     raise JobError(code="stale_input")
             elif ((source_version is not None and source_version != row["source_version"])
-                  or (source_digest is not None and source_digest != row["source_digest"])):
+                or (source_digest is not None and source_digest != row["source_digest"])
+                or (parse_result_id is not None and parse_result_id != row["parse_result_id"])):
                 raise JobError(code="stale_input")
 
             target_assessment_revision = row["assessment_revision"]
@@ -560,6 +580,7 @@ class DurableJobService:
                 if (assessment_data.get("source_id") != row["source_id"]
                         or assessment_data.get("source_version") != current_source["version"]
                         or assessment_data.get("source_digest") != current_source["digest"]
+                        or assessment_data.get("parse_result_id") != current_source["parse_result_id"]
                         or assessment_data.get("entity") != row["entity"]):
                     raise JobError(code="stale_input")
                 target_profile = assessment_data.get("profile_snapshot")
@@ -596,6 +617,7 @@ class DurableJobService:
                 "stage": requested_stage,
                 "source_version": current_source["version"] if material_changed else row["source_version"],
                 "source_digest": current_source["digest"] if material_changed else row["source_digest"],
+                "parse_result_id": current_source["parse_result_id"] if material_changed else row["parse_result_id"],
                 "assessment_revision": target_assessment_revision,
                 **configuration,
             }
@@ -693,16 +715,16 @@ class DurableJobService:
                     new_correlation = correlation_id or current.request_id or token_hex(8)
                     db.execute(
                         """INSERT INTO durable_job
-                           (job_id,workspace_key,run_id,parent_job_id,idempotency_key,request_fingerprint,envelope,entity,stage,source_id,source_version,source_digest,
+                            (job_id,workspace_key,run_id,parent_job_id,idempotency_key,request_fingerprint,envelope,entity,stage,source_id,source_version,source_digest,parse_result_id,
                             assessment,assessment_revision,profile_snapshot,baseline_snapshot,parser_version,model_version,template_version,
-                            configuration_version,status,current_stage,progress,retry_count,max_retries,created_at,queued_at,next_action,correlation_id)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            configuration_version,validation_state,blocker_code,status,current_stage,progress,retry_count,max_retries,created_at,queued_at,next_action,correlation_id)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (result_job_id, self.store.workspace_key, result_run_id, job_id, retry_idempotency,
                          pinned_fingerprint, _json(new_envelope), row["entity"], requested_stage,
-                         row["source_id"], current_source["version"], current_source["digest"],
+                         row["source_id"], current_source["version"], current_source["digest"], current_source["parse_result_id"],
                          row["assessment"], target_assessment_revision, _json(target_profile), _json(target_baseline),
                          configuration["parser_version"], configuration["model_version"],
-                         configuration["template_version"], configuration["configuration_version"],
+                         configuration["template_version"], configuration["configuration_version"], "not_run", None,
                          "queued", requested_stage, 0, 0, row["max_retries"], now, now,
                          "worker_execution", new_correlation),
                     )
@@ -766,6 +788,7 @@ class DurableJobService:
                     db.execute(
                         """UPDATE durable_job
                            SET status='queued', retry_count=?, completed_at=NULL, failure_code=NULL,
+                               validation_state='not_run', blocker_code=NULL,
                                outcome_code=NULL, progress=0, next_action='worker_execution',
                                lease_owner=NULL, lease_expires_at=NULL
                            WHERE workspace_key=? AND job_id=?""",
@@ -911,8 +934,10 @@ class DurableJobService:
                 context = self._local_context(envelope)
             else:
                 context = envelope.reauthorize(self.store, entity=job["entity"] or None, revision=job["assessment_revision"])
-            source = db.execute("SELECT id, version, digest, body_text, content_type FROM source WHERE workspace_key=? AND id=?", (self.store.workspace_key, job["source_id"])).fetchone()
-            if not source or source["version"] != job["source_version"] or source["digest"] != job["source_digest"]:
+            source = db.execute("SELECT id, version, digest, parse_result_id, body_text, content_type FROM source WHERE workspace_key=? AND id=?", (self.store.workspace_key, job["source_id"])).fetchone()
+            if (not source or source["version"] != job["source_version"]
+                    or source["digest"] != job["source_digest"]
+                    or source["parse_result_id"] != job["parse_result_id"]):
                 raise JobError(code="stale_input")
             assessment = None
             if job["assessment"] is not None:
@@ -950,7 +975,7 @@ class DurableJobService:
             params = (now, code, job_id, stage, run_id, owner) if guard else (now, code, job_id, stage)
             db.execute("UPDATE durable_job_stage SET status='blocked', completed_at=?, failure_code=?, lease_owner=NULL, lease_expires_at=NULL WHERE job_id=? AND stage=? AND status != 'completed'" + guard, params)
             job_params = (now, code, job_id, run_id, owner) if guard else (now, code, job_id)
-            db.execute("UPDATE durable_job SET status='blocked', completed_at=?, failure_code=?, next_action='review_and_resubmit', lease_owner=NULL, lease_expires_at=NULL WHERE job_id=? AND status != 'completed'" + (" AND run_id=? AND lease_owner=?" if guard else ""), job_params)
+            db.execute("UPDATE durable_job SET status='blocked', completed_at=?, failure_code=?, validation_state='blocked', blocker_code=?, next_action='review_and_resubmit', lease_owner=NULL, lease_expires_at=NULL WHERE job_id=? AND status != 'completed'" + (" AND run_id=? AND lease_owner=?" if guard else ""), (now, code, code, job_id, run_id, owner) if guard else (now, code, code, job_id))
             self._audit(db, row["workspace_key"], job_id, row["run_id"], stage, "stage_blocked", f"blocked:{job_id}:{stage}:{code}", code=code)
         self._telemetry("blocked", job_id, row["run_id"], stage, outcome="blocked", code=code)
 
@@ -1053,9 +1078,20 @@ class DurableJobService:
                     return {"claimed": True, "completed": completed, "terminal": completed, "job_id": job_id, "stage": stage, "outcome": outcome}
                 self.renew_lease(job_id, stage, run_id, owner)
                 workflow = Workflow(self.store)
-                data = workflow.mutate(job["assessment"], job["assessment_revision"], context.role, "generate_model", {},
+                data = workflow.mutate(job["assessment"], job["assessment_revision"], context.role, "generate_model", {
+                                       "job_id": job["job_id"], "run_id": job["run_id"],
+                                       "parser_version": job["parser_version"], "model_version": job["model_version"],
+                                       "template_version": job["template_version"],
+                                       "configuration_version": job["configuration_version"],
+                                       "parse_result_id": job["parse_result_id"],
+                                       },
                                        identity=context.identity_ref, context=context,
                                        idempotency_key=f"{job_id}:{stage}:{job['run_id']}")
+                if data.get("validation_state") == "blocked":
+                    code = data.get("blocker_code") or "evidence_malformed"
+                    self._block(job_id, stage, code, run_id, owner)
+                    return {"claimed": True, "completed": False, "blocked": True, "terminal": True,
+                            "job_id": job_id, "stage": stage, "failure_code": code}
                 self._progress(job_id, stage, run_id, owner, 90)
                 with closing(self.store.connect()) as db:
                     result_revision = db.execute("SELECT MAX(revision) FROM assessment_revision WHERE workspace_key=? AND assessment=? AND idempotency_key=?",
@@ -1074,7 +1110,13 @@ class DurableJobService:
             else:
                 terminal = self._fail(job_id, stage, exc.code, exc.retryable, run_id, owner)
             return {"claimed": True, "completed": False, "terminal": terminal, "job_id": job_id, "stage": stage, "failure_code": exc.code}
-        except (IntakeError, OSError, TypeError, ValueError):
+        except (IntakeError, OSError, TypeError, ValueError) as exc:
+            code = getattr(exc, "code", None)
+            if code in {"unsafe_evidence", "evidence_unavailable", "evidence_malformed", "unsupported_evidence",
+                        "payload_too_large", "anchor_unresolved", "anchor_ambiguous", "stale_evidence"}:
+                self._block(job_id, stage, code, run_id, owner)
+                return {"claimed": True, "completed": False, "blocked": True, "terminal": True,
+                        "job_id": job_id, "stage": stage, "failure_code": code}
             terminal = self._fail(job_id, stage, "stage_failed", True, run_id, owner)
             return {"claimed": True, "completed": False, "terminal": terminal, "job_id": job_id, "stage": stage, "failure_code": "stage_failed"}
         except Exception:

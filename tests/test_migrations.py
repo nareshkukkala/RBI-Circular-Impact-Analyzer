@@ -1,6 +1,7 @@
 """Versioned schema, transfer, and managed-database boundary tests."""
 
 import json
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
@@ -33,7 +34,7 @@ class MigrationTests(unittest.TestCase):
                 tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 versions = [(row[0], row[1]) for row in db.execute("SELECT version, name FROM schema_migrations").fetchall()]
             self.assertTrue(REQUIRED_TABLES.issubset(tables))
-            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills"), (5, "workspace_memberships_and_audit_history"), (6, "durable_processing_jobs"), (7, "durable_job_request_fingerprints"), (8, "durable_job_retry_lineage")])
+            self.assertEqual(versions, [(1, "initial_transactional_schema"), (2, "protected_artifact_metadata"), (3, "retention_runs_and_events"), (4, "workspace_recovery_drills"), (5, "workspace_memberships_and_audit_history"), (6, "durable_processing_jobs"), (7, "durable_job_request_fingerprints"), (8, "durable_job_retry_lineage"), (9, "evidence_safety_provenance")])
             self.assertTrue(store.schema_ready())
 
     def test_migration_retry_is_idempotent_and_legacy_rows_survive(self):
@@ -55,10 +56,13 @@ class MigrationTests(unittest.TestCase):
             store = Store(path)
             apply_migrations(store.connect, "sqlite")
             with store.connect() as db:
-                row = db.execute("SELECT publisher, digest, raw FROM source").fetchone()
+                row = db.execute("SELECT publisher, digest, raw, parse_result_id, parse_result_digest, parser_version, configuration_version FROM source").fetchone()
                 versions = db.execute("SELECT COUNT(*) FROM schema_migrations").fetchone()[0]
                 artifacts = db.execute("SELECT artifact_type, size FROM artifact ORDER BY artifact_type").fetchall()
             self.assertEqual((row["publisher"], row["digest"], row["raw"]), ("RBI", "d" * 64, b"raw"))
+            self.assertTrue(row["parse_result_id"].startswith("parse_"))
+            self.assertEqual(row["parse_result_digest"], hashlib.sha256(b"body").hexdigest())
+            self.assertEqual((row["parser_version"], row["configuration_version"]), ("parser-v1", "processing-v1"))
             self.assertEqual(versions, CURRENT_SCHEMA_VERSION)
             self.assertEqual([(item["artifact_type"], item["size"]) for item in artifacts], [("source-original", 3), ("source-parsed", 4)])
             self.assertTrue(store.schema_ready())

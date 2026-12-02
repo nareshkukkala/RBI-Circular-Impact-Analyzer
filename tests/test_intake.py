@@ -72,6 +72,18 @@ class IntakeTests(unittest.TestCase):
             self.assertEqual(store.get(second)["version"], 2)
             self.assertEqual(store.get(first)["raw"], b"<h1>First</h1>")
 
+    def test_direct_save_rejects_oversized_and_unsupported_payloads_without_persistence(self):
+        from circular_app.sources import MAX_BYTES
+        with tempfile.TemporaryDirectory() as path:
+            store = Store(Path(path) / "work.sqlite3")
+            with self.assertRaisesRegex(IntakeError, "8 MiB") as oversized:
+                store.save("https://rbi.org.in/large", "https://rbi.org.in/large", "RBI", "text/html", b"x" * (MAX_BYTES + 1))
+            self.assertEqual(oversized.exception.code, "payload_too_large")
+            with self.assertRaisesRegex(IntakeError, "unsupported") as unsupported:
+                store.save("https://rbi.org.in/type", "https://rbi.org.in/type", "RBI", "text/plain", b"evidence")
+            self.assertEqual(unsupported.exception.code, "unsupported_evidence")
+            self.assertEqual(store.list(), [])
+
 
     def test_pdf_change_and_failed_extraction_preserve_original_versions(self):
         from unittest.mock import patch
@@ -96,7 +108,12 @@ class IntakeTests(unittest.TestCase):
                 "pages": ["Recovered text"], "ocrPages": [], "totalPages": 1,
             }):
                 self.assertTrue(store.extract_pdf(current))
-            self.assertIn("Recovered text", store.get(current)["body_text"])
+            extracted = store.get(current)
+            self.assertIn("Recovered text", extracted["body_text"])
+            self.assertTrue(extracted["parse_result_id"].startswith("parse_"))
+            self.assertEqual(len(extracted["parse_result_digest"]), 64)
+            self.assertEqual(extracted["parser_version"], "parser-v1")
+            self.assertEqual(extracted["configuration_version"], "processing-v1")
             self.assertEqual(len(store.list()), 2)
 
 

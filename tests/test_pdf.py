@@ -11,6 +11,7 @@ from circular_app.pdf import (
     first_page_metadata, format_pdf_pages, parse_worker_result, pdf_page_sections,
     poppler_text, render_with_poppler,
 )
+from circular_app.sources import MAX_BYTES
 
 
 class PdfReviewTests(unittest.TestCase):
@@ -35,6 +36,14 @@ class PdfReviewTests(unittest.TestCase):
     def test_worker_payload_rejects_invalid_page_reference(self):
         with self.assertRaisesRegex(ValueError, "invalid extraction result"):
             parse_worker_result(json.dumps({"pages": ["text"], "totalPages": 1, "ocrPages": [2]}))
+
+    def test_worker_and_pdf_direct_boundaries_reject_oversized_or_malformed_input(self):
+        with self.assertRaisesRegex(ValueError, "exceeds 8 MiB"):
+            from circular_app.pdf import read_pdf
+            read_pdf(b"%PDF-" + b"x" * MAX_BYTES)
+        with self.assertRaisesRegex(ValueError, "malformed"):
+            from circular_app.pdf import read_pdf
+            read_pdf("not-bytes")
 
     def test_metadata_rejects_dates_without_known_months(self):
         self.assertEqual(first_page_metadata("Subject: Clause review\nDate: 4 Something 2026"),

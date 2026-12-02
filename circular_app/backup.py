@@ -182,7 +182,9 @@ def _manifest(snapshot, snapshot_bytes, created_at):
         raw = _decode_snapshot_bytes(row.get("raw"))
         if not isinstance(row.get("workspace_key"), str) or row.get("workspace_key") != workspace_key or not isinstance(row.get("digest"), str) or hashlib.sha256(raw).hexdigest() != row["digest"]:
             raise BackupError("backup source digest is invalid")
-        sources.append({"id": row.get("id"), "version": row.get("version"), "digest": row.get("digest")})
+        sources.append({"id": row.get("id"), "version": row.get("version"), "digest": row.get("digest"),
+                        "parse_result_id": row.get("parse_result_id"),
+                        "parse_result_digest": row.get("parse_result_digest")})
     artifacts = []
     for row in tables.get("artifact", []):
         artifacts.append({key: row.get(key) for key in (
@@ -307,8 +309,9 @@ def _verify_restored(store, snapshot, manifest):
         if actual_hashes != manifest["table_hashes"]:
             raise BackupError("restored relational history does not match manifest")
         for expected in manifest["sources"]:
-            row = db.execute("SELECT id, version, digest FROM source WHERE id = ?", (expected["id"],)).fetchone()
-            if not row or tuple(row) != (expected["id"], expected["version"], expected["digest"]):
+            row = db.execute("SELECT id, version, digest, parse_result_id, parse_result_digest FROM source WHERE id = ?", (expected["id"],)).fetchone()
+            if (not row or tuple(row) != (expected["id"], expected["version"], expected["digest"],
+                                         expected["parse_result_id"], expected["parse_result_digest"])):
                 raise BackupError("restored source version does not match manifest")
         rows = db.execute("SELECT * FROM assessment_revision ORDER BY assessment, revision").fetchall()
         actual_assessments = [_workflow_summary(row) for row in rows]

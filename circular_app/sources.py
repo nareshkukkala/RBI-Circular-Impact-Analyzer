@@ -5,6 +5,7 @@ from hashlib import sha256
 from html.parser import HTMLParser
 from http.client import HTTPSConnection
 from ipaddress import ip_address
+import json
 import re
 from queue import Empty, SimpleQueue
 import socket
@@ -27,6 +28,9 @@ HOSTS = {
     "www.npci.org.in": "NPCI",
 }
 MAX_BYTES = 8 * 1024 * 1024
+PARSER_VERSION = "parser-v1"
+CONFIGURATION_VERSION = "processing-v1"
+PARSE_RESULT_ID = re.compile(r"parse_[a-f0-9]{32}\Z")
 BOILERPLATE_TAGS = {"aside", "footer", "header", "nav", "script", "style", "template"}
 HTML_VOID_ELEMENTS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
@@ -41,6 +45,10 @@ MIN_SUBSTANTIVE_WORDS = 20
 
 class IntakeError(ValueError):
     """A publication could not be safely registered."""
+
+    def __init__(self, message="The publication could not be safely registered.", code="evidence_invalid"):
+        self.code = code
+        super().__init__(message)
 
 
 class PublisherRefused(IntakeError):
@@ -234,13 +242,20 @@ class Publication:
 
 
 def parse_publication(raw, media):
+    if not isinstance(raw, bytes) or isinstance(raw, bytearray) or not raw:
+        raise IntakeError("The publication payload is invalid.", "evidence_malformed")
+    if len(raw) > MAX_BYTES:
+        raise IntakeError("The publication exceeds 8 MiB.", "payload_too_large")
+    if not isinstance(media, str) or not media or len(media) > 256 or any(ord(char) < 32 for char in media):
+        raise IntakeError("The publication content type is invalid.", "evidence_malformed")
     media_type, _, parameters = media.partition(";")
+    media_type = media_type.strip().lower()
     if media_type == "application/pdf":
         if not raw.startswith(b"%PDF-"):
-            raise IntakeError("The publisher response is not a valid PDF header.")
+            raise IntakeError("The publisher response is not a valid PDF header.", "evidence_malformed")
         return Publication(None, None, None, "", "PDF extraction pending")
     if media_type != "text/html" or not raw.strip():
-        raise IntakeError("The publisher response does not contain supported content.")
+        raise IntakeError("The publisher response does not contain supported content.", "unsupported_evidence")
     parser = DocumentParser()
     charset_match = re.search(r"\bcharset\s*=\s*[\"']?([A-Za-z0-9._-]+)", parameters, re.IGNORECASE)
     charset = charset_match.group(1) if charset_match else "utf-8"
@@ -254,9 +269,27 @@ def parse_publication(raw, media):
     reference = parser.meta.get("dc.identifier") or parser.meta.get("circular-reference")
     title = parser.meta.get("og:title") or " ".join(parser.heading or parser.title)
     substantive_words = re.findall(r"\b[\w'-]{2,}\b", " ".join(parser.substantive))
+    if len(text.encode("utf-8")) > MAX_BYTES:
+        raise IntakeError("The extracted publication text exceeds the direct processing limit.", "payload_too_large")
     return Publication(title[:300] or None, reference,
                        parser.meta.get("article:published_time") or parser.meta.get("dc.date"),
                        text, "Text available" if len(substantive_words) >= MIN_SUBSTANTIVE_WORDS else "Needs manual inspection")
+
+
+def parse_result_identity(source_digest, source_version, body_text, parse_status,
+                          parser_version=PARSER_VERSION, configuration_version=CONFIGURATION_VERSION):
+    """Return stable, non-content-bearing identity and digest for parsed evidence."""
+    if (not isinstance(source_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", source_digest)
+            or not isinstance(source_version, int) or isinstance(source_version, bool) or source_version < 1
+            or not isinstance(body_text, str) or not isinstance(parse_status, str)):
+        raise IntakeError("The parse result identity is invalid.", "evidence_malformed")
+    parsed_digest = sha256(body_text.encode("utf-8")).hexdigest()
+    identity_material = json.dumps({
+        "source_digest": source_digest, "source_version": source_version,
+        "parse_digest": parsed_digest, "parse_status": parse_status,
+        "parser_version": parser_version, "configuration_version": configuration_version,
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"parse_{sha256(identity_material).hexdigest()[:32]}", parsed_digest
 
 
 class Store:
@@ -277,6 +310,7 @@ class Store:
                 raise ValueError("Workspace key is invalid.")
             for table in ("source", "catalog_revision", "pilot_observation", "assessment_revision"):
                 db.execute(f"UPDATE {table} SET workspace_key = ? WHERE workspace_key IS NULL", (default_workspace,))
+        self._backfill_parse_results()
         self._backfill_artifacts()
 
     def _refresh_workspace(self):
@@ -317,7 +351,8 @@ class Store:
                         ArtifactScope(self.workspace_key, "source-original", source_id=source["id"]),
                         source["raw"],
                         source["content_type"],
-                        {"kind": "source-original", "source_id": source["id"], "source_version": source["version"], "publisher": source["publisher"], "backfilled": True},
+                        {"kind": "source-original", "source_id": source["id"], "source_version": source["version"], "publisher": source["publisher"],
+                         "parse_result_id": source["parse_result_id"], "backfilled": True},
                         source["imported_at"],
                     )
                 if source["body_text"]:
@@ -332,9 +367,33 @@ class Store:
                             ArtifactScope(self.workspace_key, "source-parsed", source_id=source["id"]),
                             source["body_text"].encode("utf-8"),
                             "text/plain; charset=utf-8",
-                            {"kind": "source-parsed", "source_id": source["id"], "source_version": source["version"], "status": source["parse_status"], "backfilled": True},
+                            {"kind": "source-parsed", "source_id": source["id"], "source_version": source["version"],
+                             "status": source["parse_status"], "parse_result_id": source["parse_result_id"],
+                             "parse_result_digest": source["parse_result_digest"], "parser_version": source["parser_version"],
+                             "configuration_version": source["configuration_version"], "backfilled": True},
                             source["imported_at"],
                         )
+
+    def _backfill_parse_results(self):
+        """Assign identity to parsed legacy rows without changing their evidence."""
+        with closing(self.connect()) as db, db:
+            rows = db.execute(
+                "SELECT id, version, digest, body_text, parse_status FROM source "
+                "WHERE workspace_key = ? AND body_text <> '' AND parse_result_id IS NULL",
+                (self.workspace_key,),
+            ).fetchall()
+            for source in rows:
+                parse_id, parse_digest = parse_result_identity(
+                    source["digest"], source["version"], source["body_text"], source["parse_status"]
+                )
+                db.execute(
+                    "UPDATE source SET parse_result_id=?, parse_result_digest=?, parser_version=?, configuration_version=?, blocker_code=NULL WHERE id=? AND workspace_key=? AND parse_result_id IS NULL",
+                    (parse_id, parse_digest, PARSER_VERSION, CONFIGURATION_VERSION, source["id"], self.workspace_key),
+                )
+                db.execute(
+                    "UPDATE durable_job SET parse_result_id=? WHERE workspace_key=? AND source_id=? AND source_version=? AND source_digest=? AND parse_result_id IS NULL",
+                    (parse_id, self.workspace_key, source["id"], source["version"], source["digest"]),
+                )
 
     def link_supplied_url(self, source_id, url, context=None):
         self._refresh_workspace()
@@ -382,6 +441,12 @@ class Store:
     def save(self, source_url, final_url, issuer, media, raw, context=None):
         self._refresh_workspace()
         require_context(context, self)
+        if not isinstance(raw, bytes) or isinstance(raw, bytearray):
+            raise IntakeError("The publication payload is invalid.", "evidence_malformed")
+        if len(raw) > MAX_BYTES:
+            raise IntakeError("The publication exceeds 8 MiB.", "payload_too_large")
+        if not isinstance(media, str) or media.partition(";")[0].strip().lower() not in {"text/html", "application/pdf"}:
+            raise IntakeError("The publication content type is unsupported.", "unsupported_evidence")
         document = parse_publication(raw, media)
         digest = sha256(raw).hexdigest()
         with closing(self.connect()) as db, db:
@@ -393,15 +458,21 @@ class Store:
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM source WHERE workspace_key = ? AND final_url = ?",
                 (self.workspace_key, final_url),
             ).fetchone()
+            parse_id = parse_digest = None
+            if document.text:
+                parse_id, parse_digest = parse_result_identity(digest, version, document.text, document.status)
             insert_sql = """
                 INSERT INTO source (workspace_key, publisher, source_url, final_url, version, content_type,
-                                    digest, raw, title, reference, publication_date, body_text, parse_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    digest, raw, title, reference, publication_date, body_text, parse_status,
+                                    parse_result_id, parse_result_digest, parser_version, configuration_version, blocker_code)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """
             if self.dialect == "postgres":
                 insert_sql += " RETURNING id"
             cursor = db.execute(insert_sql, (self.workspace_key, issuer, source_url, final_url, version, media, digest, raw, document.title,
-                                              document.reference, document.publication_date, document.text, document.status))
+                                              document.reference, document.publication_date, document.text, document.status,
+                                              parse_id, parse_digest, PARSER_VERSION if parse_id else None,
+                                              CONFIGURATION_VERSION if parse_id else None, None if parse_id else "parse_pending"))
             identifier = cursor.fetchone()[0] if self.dialect == "postgres" else cursor.lastrowid
             record_artifact(
                 db,
@@ -409,7 +480,8 @@ class Store:
                 ArtifactScope(self.workspace_key, "source-original", source_id=identifier),
                 raw,
                 media,
-                {"kind": "source-original", "source_id": identifier, "source_version": version, "publisher": issuer},
+                {"kind": "source-original", "source_id": identifier, "source_version": version, "publisher": issuer,
+                 "parse_result_id": parse_id},
             )
             return identifier, True
 
@@ -419,36 +491,42 @@ class Store:
         from .pdf import first_page_metadata, format_pdf_pages, read_pdf
 
         source = self.get(source_id, context=context)
-        if not source or source["content_type"] != "application/pdf":
+        if not source or source["content_type"].partition(";")[0].strip().lower() != "application/pdf":
             return False
         if source["body_text"]:
             return True
         try:
             result = read_pdf(source["raw"])
-        except ValueError as exc:
+        except (ValueError, IntakeError) as exc:
             with closing(self.connect()) as db, db:
                 db.execute(
-                    "UPDATE source SET parse_status=? WHERE id=? AND workspace_key=? AND body_text=''",
-                    ("PDF extraction failed · retry available", source_id, self.workspace_key),
+                    "UPDATE source SET parse_status=?, blocker_code=? WHERE id=? AND workspace_key=? AND body_text=''",
+                    ("PDF extraction failed · retry available", getattr(exc, "code", "evidence_unavailable"), source_id, self.workspace_key),
                 )
-            raise IntakeError(str(exc)) from exc
+            raise IntakeError(str(exc), getattr(exc, "code", "evidence_unavailable")) from exc
         pages = result["pages"]
         body, status = format_pdf_pages(result)
         title, reference, date = first_page_metadata(pages[0] if pages else "")
+        parse_id, parse_digest = parse_result_identity(source["digest"], source["version"], body, status)
         with closing(self.connect()) as db, db:
             db.execute("""
                 UPDATE source SET body_text = ?, parse_status = ?,
                     title = COALESCE(title, ?), reference = COALESCE(reference, ?),
-                    publication_date = COALESCE(publication_date, ?)
+                    publication_date = COALESCE(publication_date, ?),
+                    parse_result_id = ?, parse_result_digest = ?, parser_version = ?,
+                    configuration_version = ?, blocker_code = NULL
                 WHERE id = ? AND workspace_key = ? AND body_text = ''
-            """, (body, status, title, reference, date, source_id, self.workspace_key))
+            """, (body, status, title, reference, date, parse_id, parse_digest, PARSER_VERSION,
+                   CONFIGURATION_VERSION, source_id, self.workspace_key))
             record_artifact(
                 db,
                 self.artifact_store,
                 ArtifactScope(self.workspace_key, "source-parsed", source_id=source_id),
                 body.encode("utf-8"),
                 "text/plain; charset=utf-8",
-                {"kind": "source-parsed", "source_id": source_id, "source_version": source["version"], "status": status},
+                {"kind": "source-parsed", "source_id": source_id, "source_version": source["version"],
+                 "status": status, "parse_result_id": parse_id, "parse_result_digest": parse_digest,
+                 "parser_version": PARSER_VERSION, "configuration_version": CONFIGURATION_VERSION},
             )
         return True
 

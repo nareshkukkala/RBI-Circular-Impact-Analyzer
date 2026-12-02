@@ -73,8 +73,45 @@ class JobTests(unittest.TestCase):
             with store.connect() as db:
                 revisions = db.execute("SELECT COUNT(*) FROM assessment_revision WHERE assessment=?", (assessment,)).fetchone()[0]
                 events = db.execute("SELECT COUNT(*) FROM durable_job_audit WHERE job_id=? AND event='stage_completed'", (status["job_id"],)).fetchone()[0]
+                provenance = db.execute(
+                    "SELECT job_id, run_id, parser_version, model_version, template_version, configuration_version, parse_result_id FROM assessment_revision WHERE assessment=? ORDER BY revision DESC LIMIT 1",
+                    (assessment,),
+                ).fetchone()
             self.assertEqual(revisions, 2)
             self.assertEqual(events, 1)
+            self.assertEqual(tuple(provenance), (
+                status["job_id"], status["run_id"], "parser-v1", "extractive",
+                "obligation-draft-v1", "processing-v1", store.get(source_id)["parse_result_id"],
+            ))
+
+    def test_evidence_blocker_is_typed_on_job_and_not_retryable(self):
+        from unittest.mock import patch
+        from circular_app.model_provider import ModelError
+
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            assessment = Workflow(store).create(source_id, {
+                "entity": "bank-a", "product": "payments", "owner": "owner",
+                "classification": "material", "baseline": "baseline",
+            }, "analyst", context=context)
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(
+                store, publisher=publisher,
+                env={"RBI_ALLOW_LOCAL_WORKER": "1", "RBI_MODEL_ENABLED": "1",
+                     "RBI_MODEL_NAME": "local-model", "RBI_MODEL_BASE_URL": "http://127.0.0.1:1"},
+            )
+            status, _ = service.submit(source_id, "model_proposal", context,
+                                       assessment=assessment, assessment_revision=1,
+                                       idempotency_key="blocked-proposal-1")
+            with patch("circular_app.model_provider.generate_proposals",
+                       side_effect=ModelError("model unavailable", "evidence_unavailable")):
+                result = service.execute(publisher.messages[0])
+            self.assertEqual(result["failure_code"], "evidence_unavailable")
+            self.assertTrue(result["blocked"])
+            current = service.status(status["job_id"], context)
+            self.assertEqual(current["status"], "blocked")
+            self.assertEqual(current["validation_state"], "blocked")
+            self.assertEqual(current["blocker_code"], "evidence_unavailable")
 
     def test_stale_pin_blocks_without_fallback_and_cross_workspace_status_is_generic(self):
         with TemporaryDirectory() as temp:
@@ -93,6 +130,19 @@ class JobTests(unittest.TestCase):
             with self.assertRaises(AuthorizationDenied) as denied:
                 DurableJobService(other).status(status["job_id"], other_context)
             self.assertEqual(denied.exception.code, "access_denied")
+
+    def test_parse_result_pin_change_alone_blocks_execution(self):
+        with TemporaryDirectory() as temp:
+            store, context, source_id = self.make_workspace(Path(temp))
+            publisher = MemoryQueuePublisher()
+            service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
+            status, _ = service.submit(source_id, "extraction", context, idempotency_key="stale-parse-1")
+            with store.connect() as db, db:
+                db.execute("UPDATE source SET parse_result_id=? WHERE id=?", ("parse_" + "a" * 32, source_id))
+            result = service.execute(publisher.messages[0])
+            self.assertEqual(result["failure_code"], "stale_input")
+            current = service.status(status["job_id"], context)
+            self.assertEqual((current["status"], current["blocker_code"]), ("blocked", "stale_input"))
 
     def test_expired_lease_is_recovered_and_completed_stage_is_not_replaced(self):
         with TemporaryDirectory() as temp:

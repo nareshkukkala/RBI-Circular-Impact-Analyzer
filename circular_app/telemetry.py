@@ -12,6 +12,7 @@ SAFE_FIELDS = frozenset({
     "request_id", "method", "route", "status", "actor_outcome", "duration_ms", "outcome",
     "identity_ref", "membership_id", "action", "timestamp", "job_id", "run_id", "stage",
     "progress", "retry_count", "failure_code", "queue_delay_ms", "correlation_id",
+    "validation_state", "blocker_code", "parse_result_id",
 })
 
 

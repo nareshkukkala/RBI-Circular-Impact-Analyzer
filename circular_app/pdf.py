@@ -8,8 +8,11 @@ import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from .sources import MAX_BYTES
+
 PAGE_LIMIT = 30
 PAGE_CHARS = 20_000
+MAX_RESULT_CHARS = PAGE_LIMIT * PAGE_CHARS
 PDF_TIMEOUT = 120
 PAGE_HEADING = re.compile(
     r"(?m)^Page ([1-9][0-9]*) — "
@@ -18,13 +21,22 @@ PAGE_HEADING = re.compile(
 
 
 def run_ocr(command, raw=b"", timeout=PDF_TIMEOUT):
-    return subprocess.run(
+    result = subprocess.run(
         command, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=timeout, check=True,
     )
+    if isinstance(result.stdout, (bytes, bytearray)) and len(result.stdout) > MAX_BYTES:
+        raise ValueError("The PDF worker response exceeds the direct size limit.")
+    return result
 
 
 def parse_worker_result(stdout):
+    if not isinstance(stdout, (str, bytes, bytearray)):
+        raise ValueError("The PDF worker returned malformed evidence.")
+    if isinstance(stdout, (bytes, bytearray)) and len(stdout) > MAX_BYTES:
+        raise ValueError("The PDF worker response exceeds the direct size limit.")
+    if isinstance(stdout, str) and len(stdout.encode("utf-8")) > MAX_BYTES:
+        raise ValueError("The PDF worker response exceeds the direct size limit.")
     try:
         result = json.loads(stdout)
         pages = result["pages"]
@@ -33,7 +45,7 @@ def parse_worker_result(stdout):
         truncated = result.get("truncatedPages", [])
         if (type(total) is not int or total < 1 or not isinstance(pages, list)
                 or not 0 < len(pages) <= min(total, PAGE_LIMIT)
-                or any(not isinstance(page, str) for page in pages)
+                or any(not isinstance(page, str) or len(page) > PAGE_CHARS for page in pages)
                 or not all(isinstance(group, list) and all(
                     type(index) is int and 1 <= index <= len(pages) for index in group
                 ) for group in (ocr_pages, truncated))):
@@ -128,6 +140,12 @@ def poppler_text(raw, deadline):
 
 
 def read_pdf(raw):
+    if not isinstance(raw, bytes) or isinstance(raw, bytearray) or not raw:
+        raise ValueError("The PDF payload is malformed.")
+    if len(raw) > MAX_BYTES:
+        raise ValueError("The PDF payload exceeds 8 MiB.")
+    if not raw.startswith(b"%PDF-"):
+        raise ValueError("The PDF payload is malformed.")
     deadline = monotonic() + PDF_TIMEOUT
     swift = shutil.which("swift") if platform.system() == "Darwin" else None
     command = [swift, str(Path(__file__).with_name("pdf_worker.swift"))] if swift else None

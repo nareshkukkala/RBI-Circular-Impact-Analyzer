@@ -65,3 +65,25 @@ class ModelProviderTests(unittest.TestCase):
         opener.open.side_effect = OSError("unavailable")
         with self.assertRaisesRegex(ModelError, "local model did not respond"):
             generate_proposals("Banks must comply.", self.env, opener)
+
+    def test_direct_input_limits_and_anchor_identity_are_typed(self):
+        with self.assertRaises(ModelError) as malformed:
+            generate_proposals(None, {})
+        self.assertEqual(malformed.exception.code, "evidence_malformed")
+        with self.assertRaises(ModelError) as oversized:
+            generate_proposals("x" * 200_001, {})
+        self.assertEqual(oversized.exception.code, "payload_too_large")
+        opener = self.provider([{"quote": "Banks must retain all records.", "action": "Retain records"}])
+        result, = generate_proposals("Banks must retain all records.", self.env, opener)
+        self.assertTrue(result["anchor_id"].startswith("anchor_"))
+        self.assertEqual(len(result["anchor_hash"]), 64)
+
+    def test_malformed_structured_output_is_rejected_without_a_candidate(self):
+        opener = self.provider([{
+            "quote": "Banks must retain all records.",
+            "action": "Retain records",
+            "execute": "approve and dispatch",
+        }])
+        with self.assertRaisesRegex(ModelError, "invalid fields") as error:
+            generate_proposals("Banks must retain all records.", self.env, opener)
+        self.assertEqual(error.exception.code, "evidence_malformed")

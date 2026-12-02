@@ -2,9 +2,10 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+import re
 
 
-CURRENT_SCHEMA_VERSION = 8
+CURRENT_SCHEMA_VERSION = 9
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
@@ -13,10 +14,10 @@ REQUIRED_TABLES = frozenset({
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
-    "source": {"id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "imported_at"},
+    "source": {"id", "workspace_key", "publisher", "source_url", "final_url", "version", "content_type", "digest", "raw", "title", "reference", "publication_date", "body_text", "parse_status", "parse_result_id", "parse_result_digest", "parser_version", "configuration_version", "blocker_code", "imported_at"},
     "supplied_source_link": {"source_id", "url"},
     "workspace_identity": {"singleton", "key"},
-    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created", "workspace_key", "idempotency_key"},
+    "assessment_revision": {"assessment", "revision", "payload", "actor", "event", "created", "workspace_key", "idempotency_key", "validation_state", "blocker_code", "parser_version", "model_version", "template_version", "configuration_version", "job_id", "run_id", "parse_result_id", "anchor_digest"},
     "catalog_revision": {"kind", "id", "version", "workspace_key", "payload", "original", "actor", "created"},
     "pilot_observation": {"id", "workspace_key", "benchmark", "segment", "issuer", "quality", "track", "metric", "blocker", "actor", "recorded_at"},
     "artifact": {"id", "workspace_key", "artifact_type", "storage_key", "object_version", "digest", "size", "media_type", "provenance", "source_id", "assessment", "revision", "entity", "created_at"},
@@ -25,14 +26,14 @@ REQUIRED_COLUMNS = {
     "recovery_drill": {"id", "workspace_key", "backup_id", "operator_action", "started_at", "completed_at", "status", "rpo_seconds", "rto_seconds", "integrity", "failure_code"},
     "workspace_membership": {"id", "workspace_key", "identity_ref", "issuer", "role", "grants", "active", "version", "previous_id", "created_at", "updated_at", "actor_ref", "reason"},
     "membership_audit": {"id", "workspace_key", "membership_id", "identity_ref", "issuer", "action", "actor_ref", "reason", "request_id", "created_at"},
-    "durable_job": {"job_id", "workspace_key", "run_id", "parent_job_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"},
+    "durable_job": {"job_id", "workspace_key", "run_id", "parent_job_id", "idempotency_key", "request_fingerprint", "envelope", "entity", "stage", "source_id", "source_version", "source_digest", "parse_result_id", "assessment", "assessment_revision", "profile_snapshot", "baseline_snapshot", "parser_version", "model_version", "template_version", "configuration_version", "validation_state", "blocker_code", "status", "current_stage", "progress", "retry_count", "max_retries", "created_at", "queued_at", "started_at", "completed_at", "failure_code", "outcome_code", "next_action", "lease_owner", "lease_expires_at", "correlation_id"},
     "durable_job_stage": {"job_id", "stage", "run_id", "ordinal", "status", "progress", "attempts", "retry_count", "created_at", "started_at", "completed_at", "failure_code", "outcome_code", "result_revision", "lease_owner", "lease_expires_at", "idempotency_key"},
     "durable_job_audit": {"id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"},
     "durable_job_retry": {"workspace_key", "request_key", "request_fingerprint", "prior_job_id", "result_job_id", "stage", "mode", "created_at"},
 }
 REQUIRED_INDEXES = {
-    "source": {"source_final_url_idx", "source_workspace_idx"},
-    "assessment_revision": {"assessment_created_idx"},
+    "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
+    "assessment_revision": {"assessment_created_idx", "assessment_provenance_idx"},
     "catalog_revision": {"catalog_kind_id_idx", "catalog_workspace_idx"},
     "pilot_observation": {"pilot_workspace_idx"},
     "artifact": {"artifact_scope_idx", "artifact_pin_idx"},
@@ -41,7 +42,7 @@ REQUIRED_INDEXES = {
     "recovery_drill": {"recovery_drill_workspace_idx"},
     "workspace_membership": {"workspace_membership_identity_idx", "workspace_membership_active_idx"},
     "membership_audit": {"membership_audit_identity_idx"},
-    "durable_job": {"durable_job_workspace_idx", "durable_job_idempotency_idx", "durable_job_lease_idx"},
+    "durable_job": {"durable_job_workspace_idx", "durable_job_idempotency_idx", "durable_job_lease_idx", "durable_job_parse_result_idx"},
     "durable_job_stage": {"durable_job_stage_lease_idx", "durable_job_stage_status_idx"},
     "durable_job_audit": {"durable_job_audit_job_idx", "durable_job_audit_idempotency_idx"},
     "durable_job_retry": {"durable_job_retry_request_idx", "durable_job_retry_prior_idx"},
@@ -443,6 +444,37 @@ SQLITE_JOB_RETRY_MIGRATION = Migration(
 POSTGRES_JOB_RETRY_MIGRATION = _postgresize(SQLITE_JOB_RETRY_MIGRATION)
 
 
+SQLITE_EVIDENCE_SAFETY_MIGRATION = Migration(
+    9,
+    "evidence_safety_provenance",
+    (
+        "ALTER TABLE source ADD COLUMN parse_result_id TEXT",
+        "ALTER TABLE source ADD COLUMN parse_result_digest TEXT",
+        "ALTER TABLE source ADD COLUMN parser_version TEXT",
+        "ALTER TABLE source ADD COLUMN configuration_version TEXT",
+        "ALTER TABLE source ADD COLUMN blocker_code TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN validation_state TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN blocker_code TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN parser_version TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN model_version TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN template_version TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN configuration_version TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN job_id TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN run_id TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN parse_result_id TEXT",
+        "ALTER TABLE assessment_revision ADD COLUMN anchor_digest TEXT",
+        "ALTER TABLE durable_job ADD COLUMN parse_result_id TEXT",
+        "ALTER TABLE durable_job ADD COLUMN validation_state TEXT",
+        "ALTER TABLE durable_job ADD COLUMN blocker_code TEXT",
+        "CREATE INDEX IF NOT EXISTS assessment_provenance_idx ON assessment_revision(workspace_key, parse_result_id, job_id, run_id)",
+        "CREATE INDEX IF NOT EXISTS durable_job_parse_result_idx ON durable_job(workspace_key, parse_result_id)",
+    ),
+)
+
+
+POSTGRES_EVIDENCE_SAFETY_MIGRATION = _postgresize(SQLITE_EVIDENCE_SAFETY_MIGRATION)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -489,20 +521,25 @@ def _ensure_workspace_ownership(connection, dialect):
                 version INTEGER NOT NULL, content_type TEXT NOT NULL, digest TEXT NOT NULL,
                 raw BLOB NOT NULL, title TEXT, reference TEXT, publication_date TEXT,
                 body_text TEXT NOT NULL, parse_status TEXT NOT NULL,
+                parse_result_id TEXT, parse_result_digest TEXT, parser_version TEXT,
+                configuration_version TEXT, blocker_code TEXT,
                 imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE (workspace_key, final_url, version)
             )""")
             _execute(connection, """INSERT INTO source_workspace_owned
                 (id, workspace_key, publisher, source_url, final_url, version, content_type, digest, raw,
-                 title, reference, publication_date, body_text, parse_status, imported_at)
+                 title, reference, publication_date, body_text, parse_status, parse_result_id,
+                 parse_result_digest, parser_version, configuration_version, blocker_code, imported_at)
                 SELECT id, workspace_key, publisher, source_url, final_url, version, content_type, digest, raw,
-                       title, reference, publication_date, body_text, parse_status, imported_at
+                       title, reference, publication_date, body_text, parse_status,
+                       parse_result_id, parse_result_digest, parser_version, configuration_version, blocker_code, imported_at
                 FROM source""")
             _execute(connection, "DROP TABLE source")
             _execute(connection, "ALTER TABLE source_workspace_owned RENAME TO source")
             _execute(connection, "PRAGMA foreign_keys = ON")
             _execute(connection, "CREATE INDEX IF NOT EXISTS source_final_url_idx ON source(final_url)")
         _execute(connection, "CREATE INDEX IF NOT EXISTS source_workspace_idx ON source(workspace_key, final_url, version)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS source_parse_result_idx ON source(workspace_key, parse_result_id)")
         _execute(connection, "CREATE INDEX IF NOT EXISTS catalog_workspace_idx ON catalog_revision(workspace_key, kind, id)")
         _execute(connection, "CREATE INDEX IF NOT EXISTS pilot_workspace_idx ON pilot_observation(workspace_key, recorded_at)")
     else:
@@ -518,6 +555,7 @@ def _ensure_workspace_ownership(connection, dialect):
         _execute(connection, "CREATE UNIQUE INDEX IF NOT EXISTS source_workspace_final_url_idx ON source(workspace_key, final_url, version)")
         _execute(connection, "CREATE UNIQUE INDEX IF NOT EXISTS pilot_workspace_unique_idx ON pilot_observation(workspace_key, benchmark, segment, issuer, quality, track, metric, blocker)")
         _execute(connection, "CREATE INDEX IF NOT EXISTS source_workspace_idx ON source(workspace_key, final_url, version)")
+        _execute(connection, "CREATE INDEX IF NOT EXISTS source_parse_result_idx ON source(workspace_key, parse_result_id)")
         _execute(connection, "CREATE INDEX IF NOT EXISTS catalog_workspace_idx ON catalog_revision(workspace_key, kind, id)")
         _execute(connection, "CREATE INDEX IF NOT EXISTS pilot_workspace_idx ON pilot_observation(workspace_key, recorded_at)")
     identity = _execute(connection, "SELECT key FROM workspace_identity WHERE singleton = 1").fetchone()
@@ -535,17 +573,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_JOB_RETRY_MIGRATION
+        return SQLITE_EVIDENCE_SAFETY_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_JOB_RETRY_MIGRATION
+        return POSTGRES_EVIDENCE_SAFETY_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 
@@ -562,13 +600,10 @@ def apply_migrations(connect, dialect="sqlite"):
             if version in applied:
                 continue
             for statement in statements:
-                if (statement.startswith("ALTER TABLE assessment_revision ADD COLUMN workspace_key")
-                        or statement.startswith("ALTER TABLE assessment_revision ADD COLUMN idempotency_key")
-                        or statement.startswith("ALTER TABLE durable_job ADD COLUMN request_fingerprint")
-                        or statement.startswith("ALTER TABLE durable_job ADD COLUMN parent_job_id")):
-                    table = "durable_job" if statement.startswith("ALTER TABLE durable_job") else "assessment_revision"
-                    column = ("request_fingerprint" if "request_fingerprint" in statement else "parent_job_id") if table == "durable_job" else ("workspace_key" if "workspace_key" in statement else "idempotency_key")
-                    if _has_column(connection, dialect, table, column):
+                if statement.startswith("ALTER TABLE") and " ADD COLUMN " in statement:
+                    match = re.match(r"ALTER TABLE ([A-Za-z_]+) ADD COLUMN ([A-Za-z_]+)", statement)
+                    table, column = match.groups() if match else (None, None)
+                    if table and column and _has_column(connection, dialect, table, column):
                         continue
                 _execute(connection, statement)
             _execute(connection, "INSERT INTO schema_migrations (version, name) VALUES (?, ?)", (version, name))
