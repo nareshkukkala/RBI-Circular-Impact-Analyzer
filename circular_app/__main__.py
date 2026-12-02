@@ -20,6 +20,7 @@ from .workflow import Workflow, active_stories, linked_gap_ids
 from .access import Account, account_for_identity, authenticate, configured_accounts
 from .catalog import Catalog
 from .pilot import Pilot
+from .scenarios import ScenarioError, ScenarioService
 from .memberships import MembershipError, MembershipStore
 from .inspection import source_view
 from . import workspace
@@ -38,7 +39,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "durable_job", "durable_job_stage", "durable_job_audit",
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
-    "jira_reconciliation_evidence", "jira_reconciliation_decision",
+    "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run",
 })
 
 
@@ -275,7 +276,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         audit_cutoff = int(configured_retention) if configured_retention else None
     else:
         audit_cutoff = audit_retention
-    base_catalog, base_pilot = Catalog(store), Pilot(store)
+    base_catalog, base_pilot, base_scenarios = Catalog(store), Pilot(store), ScenarioService(store)
     base_memberships = MembershipStore(store)
     base_jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
     accounts = named_accounts or [
@@ -295,7 +296,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         selection_fields = None
         store = base_workflow.store
         workflow = base_workflow
-        catalog, pilot = base_catalog, base_pilot
+        catalog, pilot, scenarios = base_catalog, base_pilot, base_scenarios
         memberships = base_memberships
         jobs = base_jobs
 
@@ -418,7 +419,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         if context.workspace_key != store.workspace_key:
             store = store.scoped(context.workspace_key)
             workflow = Workflow(store)
-            catalog, pilot = Catalog(store), Pilot(store)
+            catalog, pilot, scenarios = Catalog(store), Pilot(store), ScenarioService(store)
             memberships = MembershipStore(store)
             jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
             membership = memberships.resolve(context.identity_ref, context.issuer)
@@ -665,6 +666,44 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                                                           membership_settings=auth_mode == "oidc" and membership is not None and membership.is_workspace_admin,
                                                           jira_settings_access=jira_admin,
                                                           context=context), role=user_role))
+        if path == "/pilot/release-checklist":
+            if restricted:
+                return respond("404 Not Found")
+            if method == "GET":
+                try:
+                    filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=4))
+                    manifest_id = filters.get("manifest_id") or None
+                    version = int(filters["version"]) if filters.get("version") else None
+                    checklist = scenarios.checklist(manifest_id=manifest_id, version=version, context=context)
+                except (ValueError, ScenarioError, AuthorizationDenied):
+                    return respond("404 Not Found")
+                if filters.get("format") == "json" or "application/json" in env.get("HTTP_ACCEPT", ""):
+                    return respond("200 OK", json.dumps(checklist, ensure_ascii=False, sort_keys=True).encode(),
+                                   "application/json; charset=utf-8")
+                return respond("200 OK", page("Pilot release checklist",
+                    workspace.release_checklist_page(scenarios, actor, csrf, context=context), role=user_role))
+            if method == "POST":
+                if actor not in {"compliance", "product"}:
+                    return respond("403 Forbidden")
+                try:
+                    fields = urlencoded(env, 300000)
+                    if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
+                        raise PermissionError
+                    manifest = json.loads(fields.get("manifest", ""))
+                    checklist = scenarios.run(manifest, actor, context=context, request_id=request_marker)
+                except PermissionError:
+                    return respond("403 Forbidden")
+                except (ValueError, ScenarioError, IntakeError, AuthorizationDenied) as exc:
+                    emit(logger, "scenario.validation", request_id=request_marker, outcome="failed",
+                         failure_code=getattr(exc, "code", "scenario_invalid"))
+                    return respond("422 Unprocessable Entity", page("Pilot release checklist",
+                        workspace.release_checklist_page(scenarios, actor, csrf, str(exc), context=context), role=user_role))
+                emit(logger, "scenario.validation", request_id=request_marker, outcome=checklist["status"],
+                     scenario_count=checklist["scenario_count"], succeeded_count=checklist["passed"],
+                     blocked_count=checklist["blocked"], incomplete_count=checklist["incomplete"],
+                     failed_count=checklist["failed"], unsupported_approved=checklist["unsupported_approved"],
+                     unsupported_exported=checklist["unsupported_exported"])
+                return respond("303 See Other", extra=(("Location", "/pilot/release-checklist"),))
         if path in {"/catalog", "/catalog/profile", "/catalog/baseline", "/catalog/baseline_pdf", "/pilot"}:
             if restricted:
                 return respond("404 Not Found")

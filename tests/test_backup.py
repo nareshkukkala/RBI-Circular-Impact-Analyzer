@@ -6,10 +6,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from circular_app.artifacts import ArtifactScope, read_artifact, record_from_row
-from circular_app.authorization import resolve_context
+from circular_app.authorization import AuthorizationContext, resolve_context
 from circular_app.backup import BackupError, create_backup, restore_backup
 from circular_app.memberships import MembershipStore
 from circular_app.sources import Store
+from circular_app.scenarios import ScenarioService
 from circular_app.workflow import Workflow
 
 
@@ -91,6 +92,25 @@ class BackupTests(unittest.TestCase):
                 "entity": "bank-a", "product": "payments", "owner": "owner",
                 "classification": "material", "baseline": "baseline",
             }, "analyst", context=context)
+            scenario_manifest = {
+                "format": "rbi-representative-scenarios-v1", "manifest_id": "backup-corpus", "version": 1,
+                "coverage": [
+                    "rbi", "npci", "negative_applicability", "amendments", "dates", "scans", "tables",
+                    "missing_annexures", "conflicts", "invalid_citations", "unavailable_documents", "inadequate_evidence",
+                ],
+                "scenarios": [
+                    {"scenario_id": "pass", "kind": "representative_pass", "expected_outcome": "incomplete",
+                     "issuer": "RBI", "assessment": 99, "revision": 1, "source_id": source_id, "coverage": ["rbi"]},
+                    {"scenario_id": "abstain", "kind": "abstention_case", "expected_outcome": "incomplete",
+                     "issuer": "NPCI", "expected_blocker_codes": ["assessment_unavailable"], "assessment": 98, "revision": 1, "source_id": source_id, "coverage": ["npci", "scans", "tables", "missing_annexures", "conflicts", "invalid_citations"]},
+                    {"scenario_id": "unsupported", "kind": "unsupported_claim", "expected_outcome": "incomplete",
+                     "expected_blocker_codes": ["assessment_unavailable"], "assessment": 97, "revision": 1, "source_id": source_id, "coverage": ["unavailable_documents", "inadequate_evidence"]},
+                    {"scenario_id": "incomplete", "kind": "incomplete_run", "expected_outcome": "incomplete",
+                     "assessment": 96, "revision": 1, "source_id": source_id, "coverage": ["negative_applicability", "amendments", "dates"]},
+                ],
+            }
+            scenario_context = AuthorizationContext("local:compliance", "local", source.workspace_key, "compliance")
+            ScenarioService(source).run(scenario_manifest, "compliance", context=scenario_context)
             membership = memberships.update(membership.id, "analyst", ["bank-a"], "oidc:operator", "Scope narrowed", "backup-update")
             membership = memberships.deactivate(membership.id, "oidc:operator", "Temporary pause", "backup-deactivate")
             membership = memberships.reactivate(membership.id, "oidc:operator", "Restored for drill", "backup-reactivate")
@@ -112,6 +132,8 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(manifest["table_counts"]["jira_dispatch_outcome"], 1)
             self.assertEqual(manifest["table_counts"]["jira_reconciliation_evidence"], 1)
             self.assertEqual(manifest["table_counts"]["jira_reconciliation_decision"], 1)
+            self.assertEqual(manifest["table_counts"]["scenario_manifest"], 1)
+            self.assertEqual(manifest["table_counts"]["scenario_run"], 4)
             self.assertEqual(manifest["assessments"][0]["source_id"], source_id)
             restore_root = root / "restore-target"
             restore_root.mkdir()
@@ -126,6 +148,7 @@ class BackupTests(unittest.TestCase):
                 restored_dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
                 restored_evidence = db.execute("SELECT status, evidence_code, issue_key FROM jira_reconciliation_evidence").fetchone()
                 restored_decision = db.execute("SELECT decision, rationale FROM jira_reconciliation_decision").fetchone()
+                restored_scenarios = db.execute("SELECT COUNT(*) FROM scenario_run").fetchone()[0]
             self.assertEqual(tuple(source_row), (source_id, 1, source.get(source_id, context=context)["digest"]))
             self.assertEqual(drill["status"], "succeeded")
             self.assertEqual(drill["integrity"], 1)
@@ -135,6 +158,7 @@ class BackupTests(unittest.TestCase):
             self.assertEqual(tuple(restored_dispatch), ("succeeded", "PROJ-1"))
             self.assertEqual(tuple(restored_evidence), ("succeeded", "unique_match", "PROJ-1"))
             self.assertEqual(tuple(restored_decision), ("hold", "Provider evidence retained for review."))
+            self.assertEqual(restored_scenarios, 4)
             with target.connect() as db:
                 restored_row = db.execute("SELECT * FROM artifact WHERE source_id = ?", (source_id,)).fetchone()
             self.assertEqual(read_artifact(target.artifact_store, record_from_row(restored_row), ArtifactScope(target.workspace_key, "source-original", source_id=source_id)), original)

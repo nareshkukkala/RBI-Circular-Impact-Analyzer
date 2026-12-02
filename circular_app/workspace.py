@@ -538,10 +538,38 @@ def pilot_page(pilot, role, csrf, error="", activity=None, context=None):
         "numerator", "denominator", "manual_seconds", "assisted_seconds", "source_pages", "baseline_pages",
     ]) if role in {"product", "compliance"} else ""
     alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
-    return (f'<p><a href="/assessments">Assessments</a></p>{alert}'
+    return (f'<p><a href="/assessments">Assessments</a> · '
+            f'<a href="/pilot/release-checklist">Pilot release checklist</a></p>{alert}'
             f'<section><h2>Observed results</h2><pre>{scorecard}</pre></section>'
             f'<section><h2>Record pilot metadata</h2>{add}<details>'
             f'<summary>Measure definitions</summary><dl>{names}</dl></details></section>')
+
+
+def release_checklist_page(scenarios, role, csrf, error="", context=None):
+    """Render a bounded scenario checklist without source or claim content."""
+    manifests = scenarios.manifests(context=context)
+    checklist = scenarios.checklist(context=context)
+    report = escape(json.dumps(checklist, ensure_ascii=False, indent=2, sort_keys=True))
+    alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
+    options = "".join(
+        f'<li><code>{escape(row["manifest_id"])}</code> · v{row["version"]} · {escape(row["created_at"])} UTC</li>'
+        for row in manifests
+    ) or '<li class="muted">No scenario manifest has been registered.</li>'
+    form_html = ""
+    if role in {"compliance", "product"}:
+        form_html = (
+            '<form method="post" action="/pilot/release-checklist">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<label for="scenario-manifest">Representative scenario manifest JSON</label>'
+            '<textarea id="scenario-manifest" name="manifest" rows="8" maxlength="300000" required></textarea>'
+            '<button>Validate scenario corpus</button></form>'
+        )
+    return (
+        f'<p><a href="/pilot">Pilot scorecard</a> · <a href="/assessments">Assessments</a> · '
+        '<a href="/pilot/release-checklist?format=json">Download JSON checklist</a></p>'
+        f'{alert}<section><h2>Release checklist</h2><pre>{report}</pre></section>'
+        f'<section><h2>Registered manifests</h2><ul>{options}</ul>{form_html}</section>'
+    )
 
 
 def values(data):

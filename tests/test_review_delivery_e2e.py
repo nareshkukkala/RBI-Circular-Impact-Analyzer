@@ -255,6 +255,42 @@ class ReviewDeliveryE2ETests(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.request("Mira", "/catalog")[0], 404)
 
+    def test_release_checklist_route_requires_role_and_returns_safe_json(self):
+        status, _, page = self.request("ProductAdmin", "/pilot/release-checklist")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Release checklist", page)
+        coverage = [
+            "rbi", "npci", "negative_applicability", "amendments", "dates", "scans", "tables",
+            "missing_annexures", "conflicts", "invalid_citations", "unavailable_documents", "inadequate_evidence",
+        ]
+        manifest = {
+            "format": "rbi-representative-scenarios-v1", "manifest_id": "route-corpus", "version": 1,
+            "coverage": coverage,
+            "scenarios": [
+                {"scenario_id": "pass", "kind": "representative_pass", "expected_outcome": "incomplete",
+                 "issuer": "RBI", "assessment": 99, "revision": 1, "source_id": 1, "coverage": ["rbi"]},
+                {"scenario_id": "abstain", "kind": "abstention_case", "expected_outcome": "incomplete",
+                 "issuer": "NPCI", "expected_blocker_codes": ["assessment_unavailable"], "assessment": 98, "revision": 1, "source_id": 1, "coverage": ["npci", "scans", "tables", "missing_annexures", "conflicts", "invalid_citations"]},
+                {"scenario_id": "unsupported", "kind": "unsupported_claim", "expected_outcome": "incomplete",
+                 "expected_blocker_codes": ["assessment_unavailable"], "assessment": 97, "revision": 1, "source_id": 1, "coverage": ["unavailable_documents", "inadequate_evidence"]},
+                {"scenario_id": "incomplete", "kind": "incomplete_run", "expected_outcome": "incomplete",
+                 "assessment": 96, "revision": 1, "source_id": 1, "coverage": ["negative_applicability", "amendments", "dates"]},
+            ],
+        }
+        status, headers, _ = self.request("ProductAdmin", "/pilot/release-checklist", {
+            "token": self.token, "manifest": json.dumps(manifest),
+        })
+        self.assertEqual((status, headers.get("Location")), (303, "/pilot/release-checklist"))
+        status, headers, body = self.request("ProductAdmin", "/pilot/release-checklist?format=json")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        payload = json.loads(body)
+        self.assertEqual(payload["manifest"]["manifest_id"], "route-corpus")
+        self.assertNotIn("source_text", body.decode())
+        self.assertEqual(self.request("Other", "/pilot/release-checklist", {
+            "token": self.token, "manifest": json.dumps(manifest),
+        })[0], 404)
+
     def test_enabled_jira_route_previews_and_persists_outcome(self):
         from circular_app.authorization import AuthorizationContext
         from circular_app.delivery import JiraConfig, JiraFieldMetadataResult, JiraIntegrationService, JiraOutcome, JiraValidationResult

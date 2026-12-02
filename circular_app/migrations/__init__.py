@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 13
+CURRENT_SCHEMA_VERSION = 14
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
@@ -14,6 +14,7 @@ REQUIRED_TABLES = frozenset({
     "jira_integration_revision", "jira_integration_audit", "jira_mapping_revision", "jira_preview_snapshot",
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision",
+    "scenario_manifest", "scenario_run",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -44,6 +45,8 @@ REQUIRED_COLUMNS = {
     "jira_dispatch_audit": {"id", "workspace_key", "intent_id", "attempt_id", "story_id", "event", "code", "request_id", "created_at"},
     "jira_reconciliation_evidence": {"id", "evidence_id", "workspace_key", "intent_id", "attempt_id", "status", "evidence_code", "issue_key", "issue_url", "actor_ref", "request_id", "created_at"},
     "jira_reconciliation_decision": {"id", "decision_id", "workspace_key", "intent_id", "attempt_id", "decision", "rationale", "actor_ref", "request_id", "created_at"},
+    "scenario_manifest": {"id", "manifest_id", "workspace_key", "version", "digest", "manifest", "actor_ref", "request_id", "created_at"},
+    "scenario_run": {"id", "run_id", "manifest_id", "manifest_version", "workspace_key", "scenario_id", "scenario_fingerprint", "assessment", "assessment_revision", "source_id", "status", "expected_outcome", "observed_outcome", "blocker_code", "trace", "actor_ref", "request_id", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -71,6 +74,8 @@ REQUIRED_INDEXES = {
     "jira_dispatch_audit": {"jira_dispatch_audit_workspace_idx", "jira_dispatch_audit_intent_idx"},
     "jira_reconciliation_evidence": {"jira_reconciliation_evidence_attempt_idx", "jira_reconciliation_evidence_workspace_idx"},
     "jira_reconciliation_decision": {"jira_reconciliation_decision_attempt_idx", "jira_reconciliation_decision_workspace_idx"},
+    "scenario_manifest": {"scenario_manifest_workspace_idx", "scenario_manifest_identity_idx"},
+    "scenario_run": {"scenario_run_workspace_idx", "scenario_run_manifest_idx", "scenario_run_identity_idx"},
 }
 
 
@@ -840,6 +845,82 @@ POSTGRES_JIRA_RECONCILIATION_MIGRATION = Migration(
 )
 
 
+SQLITE_SCENARIO_VALIDATION_MIGRATION = Migration(
+    14,
+    "representative_scenario_validation",
+    (
+        """CREATE TABLE IF NOT EXISTS scenario_manifest (
+            id INTEGER PRIMARY KEY,
+            manifest_id TEXT NOT NULL,
+            workspace_key TEXT NOT NULL,
+            version INTEGER NOT NULL CHECK (version >= 1),
+            digest TEXT NOT NULL,
+            manifest TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, manifest_id, version),
+            UNIQUE (workspace_key, manifest_id, digest)
+        )""",
+        "CREATE INDEX IF NOT EXISTS scenario_manifest_workspace_idx ON scenario_manifest(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS scenario_manifest_identity_idx ON scenario_manifest(workspace_key, manifest_id, version)",
+        """CREATE TABLE IF NOT EXISTS scenario_run (
+            id INTEGER PRIMARY KEY,
+            run_id TEXT NOT NULL UNIQUE,
+            manifest_id TEXT NOT NULL,
+            manifest_version INTEGER NOT NULL CHECK (manifest_version >= 1),
+            workspace_key TEXT NOT NULL,
+            scenario_id TEXT NOT NULL,
+            scenario_fingerprint TEXT NOT NULL,
+            assessment INTEGER,
+            assessment_revision INTEGER,
+            source_id INTEGER,
+            status TEXT NOT NULL CHECK (status IN ('passed', 'blocked', 'incomplete', 'failed')),
+            expected_outcome TEXT NOT NULL CHECK (expected_outcome IN ('passed', 'blocked', 'incomplete')),
+            observed_outcome TEXT NOT NULL CHECK (observed_outcome IN ('passed', 'blocked', 'incomplete')),
+            blocker_code TEXT,
+            trace TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, manifest_id, manifest_version, scenario_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS scenario_run_workspace_idx ON scenario_run(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS scenario_run_manifest_idx ON scenario_run(workspace_key, manifest_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS scenario_run_identity_idx ON scenario_run(workspace_key, manifest_id, scenario_id, scenario_fingerprint)",
+        """CREATE TRIGGER IF NOT EXISTS scenario_manifest_immutable_update
+           BEFORE UPDATE ON scenario_manifest
+           BEGIN SELECT RAISE(ABORT, 'scenario manifests are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS scenario_manifest_immutable_delete
+           BEFORE DELETE ON scenario_manifest
+           BEGIN SELECT RAISE(ABORT, 'scenario manifests are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS scenario_run_immutable_update
+           BEFORE UPDATE ON scenario_run
+           BEGIN SELECT RAISE(ABORT, 'scenario runs are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS scenario_run_immutable_delete
+           BEFORE DELETE ON scenario_run
+           BEGIN SELECT RAISE(ABORT, 'scenario runs are immutable'); END""",
+    ),
+)
+
+
+POSTGRES_SCENARIO_VALIDATION_MIGRATION = Migration(
+    SQLITE_SCENARIO_VALIDATION_MIGRATION.version,
+    SQLITE_SCENARIO_VALIDATION_MIGRATION.name,
+    tuple(statement for statement in _postgresize(SQLITE_SCENARIO_VALIDATION_MIGRATION).statements
+          if not statement.startswith("CREATE TRIGGER")) + (
+        """CREATE OR REPLACE FUNCTION scenario_validation_history_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'scenario validation history is immutable'; END; $$""",
+        """CREATE TRIGGER scenario_manifest_immutable
+           BEFORE UPDATE OR DELETE ON scenario_manifest
+           FOR EACH ROW EXECUTE FUNCTION scenario_validation_history_immutable()""",
+        """CREATE TRIGGER scenario_run_immutable
+           BEFORE UPDATE OR DELETE ON scenario_run
+           FOR EACH ROW EXECUTE FUNCTION scenario_validation_history_immutable()""",
+    ),
+)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -944,17 +1025,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_JIRA_RECONCILIATION_MIGRATION
+        return SQLITE_SCENARIO_VALIDATION_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_JIRA_RECONCILIATION_MIGRATION
+        return POSTGRES_SCENARIO_VALIDATION_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 

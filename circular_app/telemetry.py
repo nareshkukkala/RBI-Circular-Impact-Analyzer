@@ -19,7 +19,8 @@ SAFE_FIELDS = frozenset({
     "draft_p95_seconds", "retry_rate", "manual_review_rate", "integration_revision", "credential_version",
     "mapping_revision", "snapshot_id", "preview_snapshot_id", "assessment_revision", "story_count", "diagnostic_count", "eligible",
     "succeeded_count", "failed_count", "uncertain_count", "intent_id", "attempt_id",
-    "resolution", "evidence_code", "decision",
+    "resolution", "evidence_code", "decision", "scenario_count", "blocked_count", "incomplete_count",
+    "unsupported_approved", "unsupported_exported",
 })
 
 
@@ -36,7 +37,7 @@ def safe_route(path):
         return "/unmatched"
     if path in {"/", "/logout", "/assessments", "/catalog", "/catalog/profile",
                 "/catalog/baseline", "/catalog/baseline_pdf", "/pilot",
-                "/health/live", "/health/ready", "/jobs", "/settings/jira"}:
+                "/pilot/release-checklist", "/health/live", "/health/ready", "/jobs", "/settings/jira"}:
         return path
     if re.fullmatch(r"/assessments/[0-9]{1,18}(?:/[a-z_]+)?", path):
         return re.sub(r"/[0-9]{1,18}", "/:id", path, count=1)

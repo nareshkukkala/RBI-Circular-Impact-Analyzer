@@ -74,3 +74,9 @@
 - source_spec: `_bmad-output/implementation-artifacts/spec-5-3-dispatch-approved-stories-idempotently.md`
   summary: Surface durable dispatch outcomes in assessment history and route the new records into the Story 5.4 reconciliation UI.
   evidence: Story 5.3 returns an immediate per-story result page and persists immutable outcome rows; the existing assessment `jira` history is the legacy path and Story 5.4 owns reconciliation of the new durable records.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-1-validate-representative-regulatory-scenarios.md`
+  summary: Execute the authorized representative RBI/NPCI corpus, including live scans, tables, annexures, conflicting facts, and design-partner historical assessments.
+  evidence: Local fixtures validate the manifest, traceability, abstention, redaction, persistence, and fail-closed contract; authorized regulatory documents and partner replay inputs are not present in this workspace.
+- source_spec: `_bmad-output/implementation-artifacts/spec-6-1-validate-representative-regulatory-scenarios.md`
+  summary: Rehearse PostgreSQL scenario persistence and immutable-trigger behavior against the managed pilot database.
+  evidence: The PostgreSQL migration and transfer definitions are present and local SQLite coverage passes, but the configured PostgreSQL integration URL is unavailable in this run.
