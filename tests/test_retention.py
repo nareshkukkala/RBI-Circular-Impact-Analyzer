@@ -61,6 +61,20 @@ class RetentionTests(unittest.TestCase):
             with self.assertRaises(ArtifactError):
                 store.artifact_store.get(expired["storage_key"], ArtifactScope(store.workspace_key, "source-original", source_id=expired_id))
 
+    def test_expired_processing_alerts_follow_workspace_retention(self):
+        with TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "workspace.sqlite3")
+            with store.connect() as db, db:
+                db.execute(
+                    "INSERT INTO processing_alert (workspace_key,alert_key,severity,component,metric,observed_value,threshold,runbook_ref,correlation_id,first_seen_at,last_seen_at,occurrences) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (store.workspace_key, "alert_" + "c" * 32, "warning", "worker", "failure_rate_percent", 25.0, 10.0,
+                     "deployment/staging/RUNBOOK.md#processing-alerts", "corr-retention", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", 1),
+                )
+            result = purge_workspace(store, RetentionPolicy(30, {}), now=datetime(2026, 12, 2, tzinfo=timezone.utc))
+            self.assertEqual(result["alerts_purged"], 1)
+            with store.connect() as db:
+                self.assertIsNone(db.execute("SELECT alert_key FROM processing_alert").fetchone())
+
     def test_purge_is_retryable_and_idempotent(self):
         with TemporaryDirectory() as temp:
             store = Store(Path(temp) / "workspace.sqlite3")

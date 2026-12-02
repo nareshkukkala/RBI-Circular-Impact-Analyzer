@@ -17,7 +17,7 @@ from .authorization import AuthorizationContext, AuthorizationDenied, Background
 from .access import Account, account_for_identity, configured_accounts
 from .model_provider import TEMPLATE_VERSION
 from .sources import IntakeError
-from .telemetry import emit
+from .telemetry import emit, lifecycle_measurements
 from .workflow import Workflow
 
 
@@ -135,6 +135,8 @@ def _version(value, default):
 
 
 def _safe_status(row, stages, next_run_id=None):
+    current_stage = next((item for item in stages if item["stage"] == row["current_stage"]), None)
+    job_measurements = lifecycle_measurements(dict(row), dict(current_stage) if current_stage else None)
     return {
         "job_id": row["job_id"],
         "run_id": row["run_id"],
@@ -153,12 +155,14 @@ def _safe_status(row, stages, next_run_id=None):
         "blocker_code": row["blocker_code"],
         "retry_count": int(row["retry_count"]),
         "next_action": row["next_action"],
+        **job_measurements,
         "stages": [
             {"stage": item["stage"], "status": item["status"], "progress": max(0, min(100, int(item["progress"]))),
              "attempts": int(item["attempts"]), "retry_count": int(item["retry_count"]),
              "started_at": _stamp(item["started_at"]) if item["started_at"] is not None else None,
              "completed_at": _stamp(item["completed_at"]) if item["completed_at"] is not None else None,
-             "failure_code": item["failure_code"], "outcome": item["outcome_code"]}
+             "failure_code": item["failure_code"], "outcome": item["outcome_code"],
+             **lifecycle_measurements(dict(row), dict(item))}
             for item in stages
         ],
     }
@@ -174,9 +178,22 @@ class DurableJobService:
         self.logger = logger
 
     def _telemetry(self, event, job_id, run_id=None, stage=None, progress=None, retry_count=None, outcome=None, code=None, correlation_id=None):
-        emit(self.logger, f"job.{event}", job_id=job_id, run_id=run_id, stage=stage,
-             progress=progress, retry_count=retry_count, outcome=outcome,
-             failure_code=code, correlation_id=correlation_id)
+        measurements = {}
+        job_values = {}
+        try:
+            with closing(self.store.connect()) as db:
+                job = db.execute("SELECT * FROM durable_job WHERE workspace_key=? AND job_id=?", (self.store.workspace_key, job_id)).fetchone()
+                stage_row = db.execute("SELECT * FROM durable_job_stage WHERE job_id=? AND stage=?", (job_id, stage)).fetchone() if stage else None
+            if job:
+                job_values = dict(job)
+                measurements = lifecycle_measurements(dict(job), dict(stage_row) if stage_row else None)
+        except Exception:
+            measurements = {"measurement_error": "measurement_unavailable"}
+        emit(self.logger, f"job.{event}", job_id=job_id, run_id=run_id or job_values.get("run_id"),
+             stage=stage or job_values.get("current_stage"), progress=progress,
+             retry_count=retry_count if retry_count is not None else job_values.get("retry_count"),
+             outcome=outcome, failure_code=code, correlation_id=correlation_id or job_values.get("correlation_id"),
+             **measurements)
 
     def _fingerprint(self, **values):
         return sha256(_json(values).encode("utf-8")).hexdigest()

@@ -166,6 +166,12 @@ class JobTests(unittest.TestCase):
             publisher = MemoryQueuePublisher()
             service = DurableJobService(store, publisher=publisher, env={"RBI_ALLOW_LOCAL_WORKER": "1"})
             status, _ = service.submit(source_id, "extraction", context, idempotency_key="backup-1")
+            with store.connect() as db, db:
+                db.execute(
+                    "INSERT INTO processing_alert (workspace_key,alert_key,severity,component,metric,observed_value,threshold,runbook_ref,correlation_id,first_seen_at,last_seen_at,occurrences) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (store.workspace_key, "alert_" + "b" * 32, "warning", "worker", "failure_rate_percent", 25.0, 10.0,
+                     "deployment/staging/RUNBOOK.md#processing-alerts", "corr-backup", "2026-12-01T00:00:00Z", "2026-12-01T00:01:00Z", 3),
+                )
             snapshot = root / "workspace.json"
             export_sqlite(store.path, snapshot)
             payload = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -175,6 +181,8 @@ class JobTests(unittest.TestCase):
             with target.connect() as db:
                 self.assertEqual(db.execute("SELECT job_id FROM durable_job").fetchone()[0], status["job_id"])
                 self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM durable_job_audit").fetchone()[0], 1)
+                alert = db.execute("SELECT alert_key, occurrences FROM processing_alert").fetchone()
+            self.assertEqual(tuple(alert), ("alert_" + "b" * 32, 3))
             bundle = root / "backup"
             create_backup(store.path, bundle, b"backup-authentication-key-2026")
             restore_root = root / "restore"
@@ -184,6 +192,8 @@ class JobTests(unittest.TestCase):
             with Store(restored).connect() as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM durable_job_stage").fetchone()[0], 1)
                 self.assertGreaterEqual(db.execute("SELECT COUNT(*) FROM durable_job_audit").fetchone()[0], 1)
+                restored_alert = db.execute("SELECT alert_key, occurrences FROM processing_alert").fetchone()
+            self.assertEqual(tuple(restored_alert), ("alert_" + "b" * 32, 3))
 
     def test_backup_and_transfer_preserve_retry_lineage(self):
         with TemporaryDirectory() as temp:

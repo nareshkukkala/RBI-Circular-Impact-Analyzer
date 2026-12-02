@@ -5,12 +5,12 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 9
+CURRENT_SCHEMA_VERSION = 10
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
     "retention_run", "retention_event", "recovery_drill", "workspace_membership", "membership_audit",
-    "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry",
+    "durable_job", "durable_job_stage", "durable_job_audit", "durable_job_retry", "processing_alert",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -30,6 +30,7 @@ REQUIRED_COLUMNS = {
     "durable_job_stage": {"job_id", "stage", "run_id", "ordinal", "status", "progress", "attempts", "retry_count", "created_at", "started_at", "completed_at", "failure_code", "outcome_code", "result_revision", "lease_owner", "lease_expires_at", "idempotency_key"},
     "durable_job_audit": {"id", "workspace_key", "job_id", "run_id", "stage", "event", "idempotency_key", "progress", "code", "created_at"},
     "durable_job_retry": {"workspace_key", "request_key", "request_fingerprint", "prior_job_id", "result_job_id", "stage", "mode", "created_at"},
+    "processing_alert": {"workspace_key", "alert_key", "severity", "component", "metric", "observed_value", "threshold", "runbook_ref", "correlation_id", "first_seen_at", "last_seen_at", "occurrences"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -46,6 +47,7 @@ REQUIRED_INDEXES = {
     "durable_job_stage": {"durable_job_stage_lease_idx", "durable_job_stage_status_idx"},
     "durable_job_audit": {"durable_job_audit_job_idx", "durable_job_audit_idempotency_idx"},
     "durable_job_retry": {"durable_job_retry_request_idx", "durable_job_retry_prior_idx"},
+    "processing_alert": {"processing_alert_workspace_idx", "processing_alert_dedupe_idx"},
 }
 
 
@@ -475,6 +477,34 @@ SQLITE_EVIDENCE_SAFETY_MIGRATION = Migration(
 POSTGRES_EVIDENCE_SAFETY_MIGRATION = _postgresize(SQLITE_EVIDENCE_SAFETY_MIGRATION)
 
 
+SQLITE_PROCESSING_MONITORING_MIGRATION = Migration(
+    10,
+    "processing_monitoring_alerts",
+    (
+        """CREATE TABLE IF NOT EXISTS processing_alert (
+            workspace_key TEXT NOT NULL,
+            alert_key TEXT NOT NULL,
+            severity TEXT NOT NULL CHECK (severity IN ('warning', 'critical')),
+            component TEXT NOT NULL,
+            metric TEXT NOT NULL,
+            observed_value REAL NOT NULL,
+            threshold REAL NOT NULL,
+            runbook_ref TEXT NOT NULL,
+            correlation_id TEXT NOT NULL,
+            first_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            occurrences INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),
+            PRIMARY KEY (workspace_key, alert_key)
+        )""",
+        "CREATE INDEX IF NOT EXISTS processing_alert_workspace_idx ON processing_alert(workspace_key, last_seen_at)",
+        "CREATE INDEX IF NOT EXISTS processing_alert_dedupe_idx ON processing_alert(workspace_key, component, metric, alert_key)",
+    ),
+)
+
+
+POSTGRES_PROCESSING_MONITORING_MIGRATION = _postgresize(SQLITE_PROCESSING_MONITORING_MIGRATION)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -573,17 +603,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_EVIDENCE_SAFETY_MIGRATION
+        return SQLITE_PROCESSING_MONITORING_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_EVIDENCE_SAFETY_MIGRATION
+        return POSTGRES_PROCESSING_MONITORING_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 

@@ -155,7 +155,7 @@ def purge_workspace(store, policy, now=None, dry_run=False):
         policy = RetentionPolicy.from_mapping(policy)
     now = _as_utc(now or datetime.now(timezone.utc))
     workspace_key = store.workspace_key
-    summary = {"evaluated": 0, "purged": 0, "protected": 0, "deferred": 0, "retained": 0, "reasons": Counter()}
+    summary = {"evaluated": 0, "purged": 0, "alerts_purged": 0, "protected": 0, "deferred": 0, "retained": 0, "reasons": Counter()}
     run_id = None
     try:
         with closing(store.connect()) as db, db:
@@ -243,6 +243,15 @@ def purge_workspace(store, policy, now=None, dry_run=False):
                 db.commit()
                 summary["purged"] += 1
                 summary["reasons"]["expired_unreferenced"] += 1
+            if not dry_run:
+                alert_cutoff = now - timedelta(days=policy.default_days)
+                db.execute("BEGIN IMMEDIATE")
+                deleted = db.execute(
+                    "DELETE FROM processing_alert WHERE workspace_key = ? AND last_seen_at < ?",
+                    (workspace_key, alert_cutoff.isoformat().replace("+00:00", "Z")),
+                )
+                summary["alerts_purged"] = deleted.rowcount
+                db.commit()
             db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """UPDATE retention_run

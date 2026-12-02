@@ -6,7 +6,13 @@
     "Environment": "staging",
     "Region": "ap-south-1",
     "Jira": "disabled",
-    "SyntheticFixturesOnly": true
+    "SyntheticFixturesOnly": true,
+    "ProcessingMonitoring": {
+      "Surface": "protected /pilot scorecard",
+      "Runbook": "deployment/staging/RUNBOOK.md#processing-alerts",
+      "Thresholds": "fixed pilot defaults; not workspace-configurable",
+      "ExternalNotifications": false
+    }
   },
   "Parameters": {
     "ArtifactImageUri": {

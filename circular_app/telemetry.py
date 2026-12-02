@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from datetime import datetime, timezone
 from secrets import token_hex
 
 
@@ -12,7 +13,10 @@ SAFE_FIELDS = frozenset({
     "request_id", "method", "route", "status", "actor_outcome", "duration_ms", "outcome",
     "identity_ref", "membership_id", "action", "timestamp", "job_id", "run_id", "stage",
     "progress", "retry_count", "failure_code", "queue_delay_ms", "correlation_id",
-    "validation_state", "blocker_code", "parse_result_id",
+    "validation_state", "blocker_code", "parse_result_id", "job_duration_ms", "stage_duration_ms",
+    "measurement_error", "severity", "component", "metric", "observed_value", "threshold",
+    "runbook_ref", "alert_key", "page_count", "scan_status", "manual_review", "draft_p50_seconds",
+    "draft_p95_seconds", "retry_rate", "manual_review_rate",
 })
 
 
@@ -84,3 +88,54 @@ def emit_authentication(logger, request_id_value, identity_ref, outcome, timesta
         request_id=request_id_value,
         timestamp=timestamp,
     )
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def lifecycle_measurements(job, stage=None):
+    """Return bounded UTC lifecycle durations without exposing job content."""
+    values = {"queue_delay_ms": None, "duration_ms": None, "job_duration_ms": None, "stage_duration_ms": None}
+    errors = []
+    job_times = {name: _timestamp(job.get(name)) for name in ("queued_at", "started_at", "completed_at")}
+    if any(job.get(name) is not None and job_times[name] is None for name in job_times):
+        errors.append("invalid_job_timestamp")
+    if job.get("completed_at") is not None and job_times["started_at"] is None:
+        errors.append("missing_job_timestamp")
+    if job_times["queued_at"] and job_times["started_at"]:
+        delay = (job_times["started_at"] - job_times["queued_at"]).total_seconds() * 1000
+        if delay >= 0:
+            values["queue_delay_ms"] = round(delay, 3)
+        else:
+            errors.append("invalid_queue_timestamp_order")
+    if job_times["started_at"] and job_times["completed_at"]:
+        duration = (job_times["completed_at"] - job_times["started_at"]).total_seconds() * 1000
+        if duration >= 0:
+            values["job_duration_ms"] = round(duration, 3)
+            values["duration_ms"] = values["job_duration_ms"]
+        else:
+            errors.append("invalid_job_timestamp_order")
+    if stage is not None:
+        stage_times = {name: _timestamp(stage.get(name)) for name in ("started_at", "completed_at")}
+        if any(stage.get(name) is not None and stage_times[name] is None for name in stage_times):
+            errors.append("invalid_stage_timestamp")
+        if stage.get("completed_at") is not None and stage_times["started_at"] is None:
+            errors.append("missing_stage_timestamp")
+        if stage_times["started_at"] and stage_times["completed_at"]:
+            duration = (stage_times["completed_at"] - stage_times["started_at"]).total_seconds() * 1000
+            if duration >= 0:
+                values["stage_duration_ms"] = round(duration, 3)
+            else:
+                errors.append("invalid_stage_timestamp_order")
+    if errors:
+        values["measurement_error"] = ";".join(sorted(set(errors)))[:128]
+    return values

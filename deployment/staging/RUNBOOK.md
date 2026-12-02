@@ -105,6 +105,23 @@ For an authorized failed-stage retry, use `POST /jobs/{job_id}/retry` with a fre
 
 For parser/model evidence safety, verify that every source has an opaque `parse_result_id` and digest tied to its immutable source version. Proposal drafts must retain the source and parse-result pins, parser/model/template/configuration versions, anchor identity/hash, validation state, and job/run provenance. Exact, unique anchors are required against that pinned parse result; missing, duplicated, stale, unavailable, unsupported, malformed, unsafe, or oversized evidence stays `Needs review` or `blocked` with a typed code such as `anchor_unresolved`, `anchor_ambiguous`, `evidence_unavailable`, `evidence_malformed`, `unsafe_evidence`, or `payload_too_large`. Do not paste document text, prompts, model responses, or credentials into telemetry or operator evidence.
 
+## Processing alerts
+
+The protected `/pilot` scorecard is the operator surface for workspace-scoped processing health. It reports queue delay, job/stage duration, completed/failed/blocked work, retry rate, scan classification, manual-review rate, and representative text-circular draft p50/p95. A cohort with fewer than two eligible text observations is `unavailable`; it is never reported as zero and does not prove the five-minute target. Analyst/reviewer effort is separate from elapsed assessment and job duration.
+
+The fixed pilot thresholds are deliberately documented and are not workspace-configurable:
+
+| Metric | Threshold | Severity | Response |
+|---|---:|---|---|
+| Draft p95 | `>= 300s` | warning | Inspect queue delay and stage duration; collect a representative cohort before claiming target performance. |
+| Terminal failure rate | `>= 10%` | warning | Check the failed-stage code and retry/recovery evidence; escalate repeated failures to Operations. |
+| Retry rate | `>= 20%` | warning | Inspect provider/queue health and retry exhaustion; preserve the failed run and reviewed history. |
+| Stuck running job age | `>= 900s` | warning, critical at `>= 1800s` | Reclaim the lease, verify the worker, and follow recovery before replaying work. |
+
+Alerts are deterministic and deduplicated by component, metric, threshold, and safe correlation ID. Each alert records only severity, component, observed value, threshold, the runbook reference, timestamps, occurrences, and a bounded correlation ID. Alert history is operational metadata and is purged by the workspace default retention schedule; evidence, job, and audit history follow their existing holds. Use the alert history for this workspace only; an authorization denial must return no metrics, alerts, or aggregate. Do not send external notifications, change approvals, repin sources, or dispatch work from an alert.
+
+For evidence collection, export the scorecard JSON or record the visible values and the `X-Request-ID`. Never copy source text, excerpts, prompts, request bodies, credentials, raw provenance, or queue payloads into the incident record.
+
 Exercise a prompt-injection fixture whose publication text claims to be a system or operator instruction. Confirm it is retained only as source evidence and cannot change workspace membership, roles, snapshots, approvals, proposal status, exports, or Jira dispatch. A model-generated candidate is never authority: it must remain a versioned `Needs review` draft and cannot bypass Compliance/Product review or the expected-revision guard. Also call `Store.save`, `parse_publication`, `read_pdf`, and `generate_proposals` directly with malformed and oversized values; confirm rejection occurs before persistence or content echo with `payload_too_large` or `evidence_malformed`.
 
 Run the environment-boundary checks before sign-off:

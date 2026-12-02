@@ -14,6 +14,8 @@ MEASURES = {
     "active_time": {"label": "Active review time", "kind": "paired"},
     "elapsed_time": {"label": "Elapsed review time", "kind": "paired"},
     "first_draft_seconds": {"label": "Time to first draft", "kind": "duration"},
+    "retry_rate": {"label": "Processing retry rate", "kind": "rate"},
+    "manual_review_rate": {"label": "Processing manual-review rate", "kind": "rate"},
     "critical_recall": {"label": "Critical obligation recall", "kind": "rate"},
     "must_catch_misses": {"label": "Misses in the must-catch set", "kind": "rate"},
     "citation_correctness": {"label": "Citation correctness", "kind": "rate"},
@@ -105,6 +107,8 @@ class Pilot:
             for name, values in dimensions.items():
                 if row[name]:
                     values[row[name]].append(row)
+        from .monitoring import ProcessingMonitor
+
         return {
             "overall": summarize(rows),
             "segments": {name: summarize(items) for name, items in sorted(segments.items())},
@@ -113,6 +117,7 @@ class Pilot:
                 for name, values in dimensions.items()
             },
             "observations": len(rows),
+            "processing": ProcessingMonitor(self.store).scorecard(context=context),
         }
 
 
@@ -169,8 +174,11 @@ def summarize(rows):
             eligible = sorted(row["assisted_seconds"] for row in records
                               if row["quality"].casefold() == "text"
                               and row["source_pages"] <= 30 and row["baseline_pages"] <= 150)
-            percentile = eligible[ceil(len(eligible) * 0.95) - 1] if eligible else None
-            result = {"cases": len(records), "eligible_cases": len(eligible), "p95_seconds": percentile,
+            sufficient = len(eligible) >= 2
+            percentile = eligible[ceil(len(eligible) * 0.95) - 1] if sufficient else None
+            result = {"cases": len(records), "eligible_cases": len(eligible),
+                      "p50_seconds": (eligible[ceil(len(eligible) * 0.50) - 1] if sufficient else None),
+                      "p95_seconds": percentile,
                       "meets_proposed_target": percentile <= 300 if percentile is not None else None}
         results[metric] = result
     return results
