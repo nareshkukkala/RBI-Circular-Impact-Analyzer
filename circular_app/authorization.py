@@ -138,10 +138,10 @@ def _latest_memberships(db, identity_ref, issuer):
         """SELECT m.* FROM workspace_membership AS m
            JOIN (SELECT workspace_key, MAX(version) AS version
                  FROM workspace_membership
-                 WHERE identity_ref = ? AND (? IS NULL OR issuer = ?)
+                 WHERE identity_ref = ? AND (CAST(? AS TEXT) IS NULL OR issuer = ?)
                  GROUP BY workspace_key) AS latest
              ON latest.workspace_key = m.workspace_key AND latest.version = m.version
-          WHERE m.identity_ref = ? AND (? IS NULL OR m.issuer = ?)""",
+          WHERE m.identity_ref = ? AND (CAST(? AS TEXT) IS NULL OR m.issuer = ?)""",
         (identity_ref, issuer, issuer, identity_ref, issuer, issuer),
     ).fetchall()
 

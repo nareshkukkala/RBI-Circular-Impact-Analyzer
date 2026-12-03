@@ -1498,7 +1498,7 @@ class JiraDispatchService:
             membership = db.execute(
                 """SELECT * FROM workspace_membership
                    WHERE workspace_key = ? AND identity_ref = ?
-                     AND (? IS NULL OR issuer = ?)
+                     AND (CAST(? AS TEXT) IS NULL OR issuer = ?)
                    ORDER BY version DESC LIMIT 1""",
                 (self.store.workspace_key, current.identity_ref, current.issuer, current.issuer),
             ).fetchone()

@@ -179,8 +179,8 @@ class Workflow:
         with closing(self.store.connect()) as db:
             rows = db.execute("""
                 SELECT * FROM assessment_revision
-                WHERE workspace_key = ? AND assessment=? AND (? IS NULL OR revision = ?)
-                  AND (? IS NULL OR created >= datetime('now', ?))
+                WHERE workspace_key = ? AND assessment=? AND (CAST(? AS INTEGER) IS NULL OR revision = ?)
+                  AND (CAST(? AS INTEGER) IS NULL OR created >= datetime('now', ?))
                 ORDER BY revision DESC
             """, (self.workspace_key, identifier, pinned_revision, pinned_revision, visible_days, f"-{visible_days} days")).fetchall()
         result = [decode(row) for row in rows]

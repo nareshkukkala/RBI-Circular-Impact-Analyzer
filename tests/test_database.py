@@ -44,6 +44,17 @@ class PostgresRowTests(unittest.TestCase):
             "INSERT INTO example (id) VALUES (%s) ON CONFLICT DO NOTHING RETURNING id",
         )
 
+    def test_postgres_translation_accepts_typed_nullable_predicates(self):
+        raw = _RawConnection()
+        PostgresConnection(raw).execute(
+            "SELECT (CAST(? AS INTEGER) IS NULL OR revision = ?)", (None, None),
+        )
+
+        self.assertEqual(
+            raw.raw_cursor.statement,
+            "SELECT (CAST(%s AS INTEGER) IS NULL OR revision = %s)",
+        )
+
     def test_row_supports_named_and_positional_access_without_scalar_unpacking(self):
         row = PostgresRow(("value", "label"), (7, "example"))
 

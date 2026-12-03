@@ -160,7 +160,7 @@ class Catalog:
         with closing(self.store.connect()) as db:
             rows = [decode(row) for row in db.execute("""
                 SELECT kind,id,version,payload,actor,created FROM catalog_revision AS latest
-                WHERE workspace_key=? AND kind=? AND (? IS NULL OR version=?) AND version=(
+                WHERE workspace_key=? AND kind=? AND (CAST(? AS INTEGER) IS NULL OR version=?) AND version=(
                     SELECT MAX(version) FROM catalog_revision
                     WHERE workspace_key=latest.workspace_key AND kind=latest.kind AND id=latest.id
                 ) ORDER BY id
@@ -177,7 +177,7 @@ class Catalog:
         with closing(self.store.connect()) as db:
             row = db.execute(
                 "SELECT kind,id,version,payload,actor,created FROM catalog_revision "
-                "WHERE workspace_key=? AND kind=? AND id=? AND (? IS NULL OR version=?) ORDER BY version DESC LIMIT 1",
+                "WHERE workspace_key=? AND kind=? AND id=? AND (CAST(? AS INTEGER) IS NULL OR version=?) ORDER BY version DESC LIMIT 1",
                 (self.store.workspace_key, kind, record_id, version, version),
             ).fetchone()
         result = decode(row) if row else None
@@ -190,7 +190,7 @@ class Catalog:
         with closing(self.store.connect()) as db:
             rows = [decode(row) for row in db.execute(
                 "SELECT kind,id,version,payload,actor,created FROM catalog_revision "
-                "WHERE workspace_key=? AND kind=? AND id=? AND (? IS NULL OR version=?) ORDER BY version DESC",
+                "WHERE workspace_key=? AND kind=? AND id=? AND (CAST(? AS INTEGER) IS NULL OR version=?) ORDER BY version DESC",
                 (self.store.workspace_key, kind, record_id, revision if revision is not None else current.revision,
                  revision if revision is not None else current.revision),
             )]
