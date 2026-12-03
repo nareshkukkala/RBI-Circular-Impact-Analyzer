@@ -1441,7 +1441,10 @@ def _schema_status(connection, dialect):
                 indexes[table] = {row[0] for row in _execute(connection, "SELECT indexname FROM pg_indexes WHERE schemaname='public' AND tablename=%s", (table,)).fetchall()}
         if "schema_migrations" not in tables:
             return 0, REQUIRED_TABLES
-        history_rows = [tuple(row) for row in _execute(connection, "SELECT version, name FROM schema_migrations ORDER BY version").fetchall()]
+        history_rows = [
+            (row[0], row[1])
+            for row in _execute(connection, "SELECT version, name FROM schema_migrations ORDER BY version").fetchall()
+        ]
         history = history_rows[-1] if history_rows else None
         version = history[0] if history else 0
         missing = set(REQUIRED_TABLES - tables)

@@ -144,7 +144,7 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
                 security_count = db.execute("SELECT COUNT(*) FROM security_acceptance_result").fetchone()[0]
                 recovery_count = db.execute("SELECT COUNT(*) FROM recovery_performance_acceptance").fetchone()[0]
-            self.assertEqual(tuple(dispatch), ("succeeded", "PROJ-1"))
+            self.assertEqual((dispatch[0], dispatch[1]), ("succeeded", "PROJ-1"))
             self.assertEqual(security_count, 9)
             self.assertEqual(recovery_count, 1)
             db = postgres.connect()
