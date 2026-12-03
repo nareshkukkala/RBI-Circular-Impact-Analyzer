@@ -29,7 +29,7 @@
 # - Dev moves story to 'review', then runs code-review (fresh context, different LLM recommended)
 # - Retrospective appends its action items to action_items; the status view surfaces open ones
 generated: 12-01-2026 00:00
-last_updated: 03-12-2026 09:46
+last_updated: 03-12-2026 13:28
 project: RBI Circular Impact Analyzer — Phase 2 Production Pilot
 project_key: NOKEY
 tracking_system: file-system
@@ -42,37 +42,37 @@ development_status:
   1-4-verify-releases-and-recover-through-rollback: done
   epic-1-retrospective: optional
 
-  epic-2: in-progress
+  epic-2: done
   2-1-migrate-transactional-workspace-data-safely: done
   2-2-store-document-artifacts-in-protected-object-storage: done
   2-3-apply-retention-and-purge-policies: done
   2-4-back-up-and-restore-a-workspace: done
   epic-2-retrospective: optional
 
-  epic-3: in-progress
+  epic-3: done
   3-1-authenticate-users-through-hosted-identity: done
   3-2-manage-workspace-memberships-and-grants: done
-  3-3-enforce-isolation-across-application-and-background-access: review
-  3-4-manage-secrets-and-credential-rotation: review
+  3-3-enforce-isolation-across-application-and-background-access: done
+  3-4-manage-secrets-and-credential-rotation: done
   epic-3-retrospective: optional
 
-  epic-4: in-progress
-  4-1-submit-and-track-durable-processing-jobs: review
-  4-2-retry-failed-stages-without-losing-reviewed-work: review
-  4-3-keep-parser-and-model-processing-evidence-safe: review
-  4-4-monitor-processing-health-and-performance: review
+  epic-4: done
+  4-1-submit-and-track-durable-processing-jobs: done
+  4-2-retry-failed-stages-without-losing-reviewed-work: done
+  4-3-keep-parser-and-model-processing-evidence-safe: done
+  4-4-monitor-processing-health-and-performance: done
   epic-4-retrospective: optional
 
-  epic-5: in-progress
-  5-1-configure-and-validate-a-jira-sandbox-connection: review
-  5-2-preview-and-validate-the-jira-field-mapping: review
-  5-3-dispatch-approved-stories-idempotently: review
-  5-4-reconcile-uncertain-jira-outcomes-safely: backlog
+  epic-5: done
+  5-1-configure-and-validate-a-jira-sandbox-connection: done
+  5-2-preview-and-validate-the-jira-field-mapping: done
+  5-3-dispatch-approved-stories-idempotently: done
+  5-4-reconcile-uncertain-jira-outcomes-safely: done
   epic-5-retrospective: optional
 
-  epic-6: in-progress
-  6-1-validate-representative-regulatory-scenarios: backlog
-  6-2-complete-security-isolation-and-audit-acceptance: backlog
-  6-3-verify-recovery-and-pilot-performance-targets: review
-  6-4-approve-and-operate-the-controlled-pilot-release: review
+  epic-6: done
+  6-1-validate-representative-regulatory-scenarios: done
+  6-2-complete-security-isolation-and-audit-acceptance: done
+  6-3-verify-recovery-and-pilot-performance-targets: done
+  6-4-approve-and-operate-the-controlled-pilot-release: done
   epic-6-retrospective: optional
