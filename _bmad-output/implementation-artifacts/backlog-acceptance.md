@@ -4,7 +4,7 @@ Done indicates local acceptance. Review indicates implementation exists with rem
 
 | Story | Status | Evidence or remaining check |
 | --- | --- | --- |
-| 1.1 Official circular registration | Review | Local import, destination, timeout, declared HTML charset, and failure handling checks pass. Validate representative live RBI and NPCI links. The reported NPCI URL refused direct import. |
+| 1.1 Official circular registration | Review | Local import, destination, timeout, declared HTML charset, and failure handling checks pass. A read-only attempt through the application’s bounded fetch path against current official RBI and NPCI sources returned `The publisher could not be reached` in this runtime; representative live import evidence remains open. |
 | 1.2 PDF upload and versioning | Done | Uploaded provenance, unchanged-content deduplication, changed-content versioning, and recorded extraction failure with retry passed. |
 | 1.3 Inspect source and gaps | Review | Protected inline PDF, original download, extracted page and section anchors, and source coverage warnings pass local checks. Verify native preview in supported browsers and extraction on representative scans. |
 | 2.1 Draft cited obligations | Done | Extractive candidates and invalid-anchor gates pass. Live Ollama `qwen2.5:1.5b` verification produced 2 anchored candidates from the representative obligation fixture; the instruction-like fixture produced no candidates, and all observed output remained `Needs review` with no approval or dispatch action. |
