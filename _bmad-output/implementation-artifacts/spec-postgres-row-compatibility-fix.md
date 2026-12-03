@@ -31,6 +31,7 @@ context: []
 - Expanded the PostgreSQL integration contract to cover source version increments, catalog revision increments, and workflow scorecard reads.
 - Corrected PostgreSQL `INSERT OR IGNORE ... RETURNING` translation so conflict handling appears before the returning clause, with a focused SQL translation regression test.
 - Typed nullable PostgreSQL predicates at their call sites so `NULL` parameters remain inferable without changing SQLite semantics.
+- Normalized the optional workflow history interval parameter to `NULL` instead of constructing the invalid `-None days` interval.
 
 ## Review Triage Log
 

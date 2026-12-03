@@ -176,13 +176,14 @@ class Workflow:
     def history(self, identifier, visible_days=None, context=None, revision=None):
         current = self._guard(context, revision=revision)
         pinned_revision = revision if revision is not None else current.revision
+        visible_interval = f"-{visible_days} days" if visible_days is not None else None
         with closing(self.store.connect()) as db:
             rows = db.execute("""
                 SELECT * FROM assessment_revision
                 WHERE workspace_key = ? AND assessment=? AND (CAST(? AS INTEGER) IS NULL OR revision = ?)
                   AND (CAST(? AS INTEGER) IS NULL OR created >= datetime('now', ?))
                 ORDER BY revision DESC
-            """, (self.workspace_key, identifier, pinned_revision, pinned_revision, visible_days, f"-{visible_days} days")).fetchall()
+            """, (self.workspace_key, identifier, pinned_revision, pinned_revision, visible_days, visible_interval)).fetchall()
         result = [decode(row) for row in rows]
         visible = []
         for row in result:
