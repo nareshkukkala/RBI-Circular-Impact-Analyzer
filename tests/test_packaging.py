@@ -29,7 +29,7 @@ class PackagingContractTests(unittest.TestCase):
             re.findall(r'"([^"]+)"', dependency_block.group(1)),
             ["gunicorn==27.0.1", "psycopg==3.3.9", "psycopg-binary==3.3.9", "boto3==1.44.16", "botocore==1.44.16", "jmespath==1.1.0", "s3transfer==0.19.3", "python-dateutil==2.9.0.post0", "six==1.17.0", "urllib3==2.8.0", "typing-extensions==4.15.0"],
         )
-        self.assertIn('requires = ["setuptools==84.1.0", "wheel==0.46.2"]', metadata)
+        self.assertIn('requires = ["setuptools==84.1.0", "wheel==0.46.2", "packaging==26.4"]', metadata)
 
     def test_lock_files_are_exact_and_hash_enforced(self):
         production = self.read("requirements-prod.lock")
@@ -59,6 +59,7 @@ class PackagingContractTests(unittest.TestCase):
         self.assertEqual(self.requirement_lines(build), [
             "setuptools==84.1.0 --hash=sha256:5231689c6ac8156cd155cfb98c3fd6fb252c3e7e9bd3d78b64d3c55f132624c9",
             "wheel==0.46.2 --hash=sha256:33ae60725d69eaa249bc1982e739943c23b34b58d51f1cb6253453773aca6e65",
+            "packaging==26.4 --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2",
         ])
 
     def requirement_lines(self, lock):
