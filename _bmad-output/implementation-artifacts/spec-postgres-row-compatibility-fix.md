@@ -32,6 +32,7 @@ context: []
 - Corrected PostgreSQL `INSERT OR IGNORE ... RETURNING` translation so conflict handling appears before the returning clause, with a focused SQL translation regression test.
 - Typed nullable PostgreSQL predicates at their call sites so `NULL` parameters remain inferable without changing SQLite semantics.
 - Normalized the optional workflow history interval parameter to `NULL` instead of constructing the invalid `-None days` interval.
+- Updated CI checkout depth so the diff-formatting step can resolve the push or pull-request comparison base.
 
 ## Review Triage Log
 
