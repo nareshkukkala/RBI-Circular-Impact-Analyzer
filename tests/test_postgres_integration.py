@@ -9,6 +9,7 @@ from circular_app.migrations.transfer import export_sqlite, import_snapshot
 from circular_app.artifacts import LocalArtifactStore
 from circular_app.access import Account
 from circular_app.authorization import AuthorizationContext, local_context
+from circular_app.catalog import Catalog
 from circular_app.delivery import JiraIntegrationService
 from circular_app.memberships import MembershipStore
 from circular_app.pilot import Pilot
@@ -140,6 +141,19 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
             import_snapshot(snapshot, postgres.connect, "postgres", postgres.artifact_store)
             self.assertTrue(postgres.schema_ready())
             self.assertEqual(postgres.get(source_id)["digest"], sqlite_store.get(source_id)["digest"])
+            analyst_context = local_context(postgres, Account("analyst", "analyst", ""))
+            catalog = Catalog(postgres)
+            profile = catalog.save(
+                "profile", {"entity": "PG entity", "product": "UPI", "owner": "Ada",
+                             "classification": "Payment provider", "role": "Issuer"},
+                "analyst", context=analyst_context,
+            )
+            updated_profile = catalog.save(
+                "profile", {"entity": "PG entity", "product": "UPI", "owner": "Ada",
+                             "classification": "Payment provider", "role": "Acquirer"},
+                "analyst", profile["id"], profile["version"], context=analyst_context,
+            )
+            self.assertEqual(updated_profile["version"], 2)
             with postgres.connect() as db:
                 dispatch = db.execute("SELECT status, issue_key FROM jira_dispatch_outcome").fetchone()
                 security_count = db.execute("SELECT COUNT(*) FROM security_acceptance_result").fetchone()[0]
@@ -163,6 +177,12 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 b"<html><body>Second circular evidence words for a deterministic integration fixture.</body></html>",
             )
             self.assertGreater(new_source_id, source_id)
+            second_version_id, _ = postgres.save(
+                "https://rbi.org.in/b", "https://rbi.org.in/b", "RBI", "text/html",
+                b"<html><body>Third circular evidence words for the same final URL and versioning fixture.</body></html>",
+            )
+            self.assertEqual(postgres.get(new_source_id)["version"], 1)
+            self.assertEqual(postgres.get(second_version_id)["version"], 2)
             new_observation_id = Pilot(postgres).record(
                 {"benchmark": "b2", "segment": "s", "metric": "completion", "numerator": "1", "denominator": "1"},
                 "product",
@@ -174,6 +194,7 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                 "classification": "medium", "baseline": "baseline",
             }, "analyst")
             self.assertEqual(workflow.history(assessment_id)[0]["assessment"], assessment_id)
+            self.assertEqual(workflow.scorecard(context=analyst_context)["Assessments"], 1)
             memberships = MembershipStore(postgres)
             membership = memberships.add(
                 "pg-user", "https://issuer.example", "analyst", None,

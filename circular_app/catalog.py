@@ -131,15 +131,15 @@ class Catalog:
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if record_id is None:
-                record_id, = db.execute(
+                record_id = db.execute(
                     "SELECT COALESCE(MAX(id),0)+1 FROM catalog_revision WHERE kind = ?", (kind,),
-                ).fetchone()
+                ).fetchone()[0]
                 version = 1
             else:
-                latest, = db.execute(
+                latest = db.execute(
                     "SELECT MAX(version) FROM catalog_revision WHERE workspace_key = ? AND kind = ? AND id = ?",
                     (self.store.workspace_key, kind, record_id),
-                ).fetchone()
+                ).fetchone()[0]
                 if latest is None:
                     raise IntakeError("Choose a saved catalog record.")
                 if latest != expected:

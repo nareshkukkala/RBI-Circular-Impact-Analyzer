@@ -303,7 +303,7 @@ class Store:
             database_path.chmod(0o600)
         with closing(self.connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO workspace_identity VALUES (1, ?)", (sha256(str(database_path).encode()).hexdigest()[:32],))
-            default_workspace, = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()
+            default_workspace = db.execute("SELECT key FROM workspace_identity WHERE singleton=1").fetchone()[0]
             self._explicit_workspace = workspace_key is not None
             self.workspace_key = workspace_key or default_workspace
             if not isinstance(self.workspace_key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", self.workspace_key):
@@ -454,10 +454,10 @@ class Store:
             existing = db.execute("SELECT id FROM source WHERE workspace_key = ? AND digest = ?", (self.workspace_key, digest)).fetchone()
             if existing:
                 return existing["id"], False
-            version, = db.execute(
+            version = db.execute(
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM source WHERE workspace_key = ? AND final_url = ?",
                 (self.workspace_key, final_url),
-            ).fetchone()
+            ).fetchone()[0]
             parse_id = parse_digest = None
             if document.text:
                 parse_id, parse_digest = parse_result_identity(digest, version, document.text, document.status)

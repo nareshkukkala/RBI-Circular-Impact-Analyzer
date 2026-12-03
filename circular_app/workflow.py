@@ -86,7 +86,7 @@ class Workflow:
             db.execute("BEGIN IMMEDIATE")
             # Assessment IDs remain stable aggregate IDs across the shared
             # database; workspace_key is the authorization boundary.
-            identifier, = db.execute("SELECT COALESCE(MAX(assessment),0)+1 FROM assessment_revision").fetchone()
+            identifier = db.execute("SELECT COALESCE(MAX(assessment),0)+1 FROM assessment_revision").fetchone()[0]
             self.insert(db, identifier, 1, payload, actor, "Created", self.workspace_key)
         return identifier
 
@@ -160,15 +160,16 @@ class Workflow:
     def scorecard(self, context=None):
         self._guard(context)
         with closing(self.store.connect()) as db, db:
-            total, = db.execute("SELECT COUNT(DISTINCT assessment) FROM assessment_revision WHERE workspace_key = ?", (self.workspace_key,)).fetchone()
-            for_review, = db.execute(
+            total = db.execute("SELECT COUNT(DISTINCT assessment) FROM assessment_revision WHERE workspace_key = ?", (self.workspace_key,)).fetchone()[0]
+            for_review = db.execute(
                 "SELECT COUNT(DISTINCT assessment) FROM assessment_revision WHERE workspace_key = ? AND event='submit'", (self.workspace_key,)
-            ).fetchone()
-            reports, csvs = db.execute("""
+            ).fetchone()[0]
+            report_counts = db.execute("""
                 SELECT COUNT(CASE WHEN event='export_report' THEN 1 END),
                        COUNT(CASE WHEN event='export_csv' THEN 1 END)
                 FROM assessment_revision WHERE workspace_key = ?
             """, (self.workspace_key,)).fetchone()
+            reports, csvs = report_counts[0], report_counts[1]
         return {"Assessments": total, "Submitted for Compliance": for_review,
                 "Reports exported": reports, "CSV batches exported": csvs}
 

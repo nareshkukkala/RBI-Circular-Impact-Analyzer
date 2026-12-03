@@ -1,0 +1,42 @@
+import unittest
+
+from circular_app.database import PostgresConnection, PostgresRow
+
+
+class _RawCursor:
+    description = (("value",), ("label",))
+
+    def __init__(self):
+        self.statement = None
+
+    def execute(self, statement, params):
+        self.statement = statement
+
+    def fetchone(self):
+        return (7, "example")
+
+
+class _RawConnection:
+    def __init__(self):
+        self.raw_cursor = _RawCursor()
+
+    def cursor(self):
+        return self.raw_cursor
+
+
+class PostgresRowTests(unittest.TestCase):
+    def test_connection_adapter_preserves_scalar_query_values(self):
+        raw = _RawConnection()
+        row = PostgresConnection(raw).execute("SELECT 7 AS value, 'example' AS label").fetchone()
+
+        self.assertEqual(raw.raw_cursor.statement, "SELECT 7 AS value, 'example' AS label")
+        self.assertEqual(row[0], 7)
+        self.assertEqual(row[1], "example")
+
+    def test_row_supports_named_and_positional_access_without_scalar_unpacking(self):
+        row = PostgresRow(("value", "label"), (7, "example"))
+
+        self.assertEqual(row[0], 7)
+        self.assertEqual(row["value"], 7)
+        self.assertEqual(dict(row), {"value": 7, "label": "example"})
+        self.assertEqual(tuple(row), ("value", "label"))
