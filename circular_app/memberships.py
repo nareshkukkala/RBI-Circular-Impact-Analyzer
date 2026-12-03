@@ -8,7 +8,7 @@ import re
 from .identity import stable_identity_reference
 
 
-SUPPORTED_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
+SUPPORTED_ROLES = frozenset({"analyst", "compliance", "product", "operations", "audit"})
 IDENTITY_REFERENCE = re.compile(r"oidc:[0-9a-f]{32}\Z")
 MAX_REASON_LENGTH = 2000
 

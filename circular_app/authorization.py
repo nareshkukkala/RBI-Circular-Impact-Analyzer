@@ -8,7 +8,7 @@ import re
 
 _WORKSPACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-_ROLES = frozenset({"analyst", "compliance", "product", "audit"})
+_ROLES = frozenset({"analyst", "compliance", "product", "operations", "audit"})
 
 
 class AuthorizationDenied(PermissionError):

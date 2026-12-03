@@ -214,7 +214,7 @@ def membership_settings(memberships, csrf, error="", audit_events=()):
             f'<input name="reason" required maxlength="2000" placeholder="Reason" aria-label="Reason for {action}">'
             f'<button>{button}</button></form></td></tr>'
         )
-    role_options = "".join(f'<option value="{role}">{role.capitalize()}</option>' for role in ("analyst", "compliance", "product", "audit"))
+    role_options = "".join(f'<option value="{role}">{role.capitalize()}</option>' for role in ("analyst", "compliance", "product", "operations", "audit"))
     table = (
         '<div class="table"><table><thead><tr><th>ID</th><th>Identity reference</th><th>Issuer</th>'
         '<th>Role</th><th>Grants</th><th>State</th><th>Version</th><th>Action</th></tr></thead>'
@@ -548,7 +548,7 @@ def pilot_page(pilot, role, csrf, error="", activity=None, context=None):
 def release_checklist_page(scenarios, role, csrf, error="", context=None, security=None,
                            recovery_performance=None, manifest_id=None, version=None,
                            security_manifest_id=None, security_version=None,
-                           recovery_performance_id=None):
+                           recovery_performance_id=None, pilot_release=None, decision_id=None):
     """Render a bounded scenario checklist without source or claim content."""
     manifests = scenarios.manifests(context=context)
     checklist = scenarios.checklist(
@@ -556,6 +556,11 @@ def release_checklist_page(scenarios, role, csrf, error="", context=None, securi
         security_manifest_id=security_manifest_id, security_version=security_version,
         recovery_performance=recovery_performance, recovery_performance_id=recovery_performance_id,
     )
+    decision = pilot_release.get(decision_id, context=context) if pilot_release and decision_id else (
+        pilot_release.latest(context=context) if pilot_release else None
+    )
+    if decision:
+        checklist["release_decision"] = decision
     report = escape(json.dumps(checklist, ensure_ascii=False, indent=2, sort_keys=True))
     alert = f'<p role="alert" class="error">{escape(error)}</p>' if error else ""
     options = "".join(
@@ -585,6 +590,36 @@ def release_checklist_page(scenarios, role, csrf, error="", context=None, securi
             '<textarea id="recovery-performance" name="recovery_performance" rows="10" maxlength="100000" required></textarea>'
             '<button>Record recovery/performance acceptance</button></form>'
         )
+    if role in {"compliance", "product", "operations"}:
+        form_html += (
+            '<form method="post" action="/pilot/release-checklist">'
+            f'<input type="hidden" name="token" value="{escape(csrf)}">'
+            '<input type="hidden" name="release_action" value="prepare">'
+            '<label for="release-checklist">Complete release checklist JSON (include integration and audit status)</label>'
+            '<textarea id="release-checklist" name="release_checklist" rows="8" maxlength="300000" required></textarea>'
+            '<label for="release-scope">Exact release scope JSON</label>'
+            '<textarea id="release-scope" name="release_scope" rows="3" maxlength="10000" required>{}</textarea>'
+            '<label for="release-evidence">Evidence references JSON</label>'
+            '<textarea id="release-evidence" name="release_evidence" rows="3" maxlength="30000" required>[]</textarea>'
+            '<label for="release-risks">Risks JSON</label>'
+            '<textarea id="release-risks" name="release_risks" rows="3" maxlength="30000">[]</textarea>'
+            '<label for="rollback-criteria">Rollback criteria</label>'
+            '<input id="rollback-criteria" name="rollback_criteria" maxlength="2048" required>'
+            '<button>Prepare pilot release decision</button></form>'
+        )
+        if decision:
+            decision_id_value = escape(decision["decision_id"])
+            form_html += (
+                '<form method="post" action="/pilot/release-checklist">'
+                f'<input type="hidden" name="token" value="{escape(csrf)}"><input type="hidden" name="decision_id" value="{decision_id_value}">'
+                '<label for="release-rationale">Attestation or action rationale</label>'
+                '<input id="release-rationale" name="rationale" maxlength="2048" required>'
+                '<button name="release_action" value="attest">Record role attestation</button>'
+                '<button name="release_action" value="approve">Approve (Operations)</button>'
+                '<button name="release_action" value="reject">Reject</button>'
+                '<button name="release_action" value="withdraw">Withdraw</button>'
+                '<button name="release_action" value="rollback">Rollback</button></form>'
+            )
     return (
         f'<p><a href="/pilot">Pilot scorecard</a> · <a href="/assessments">Assessments</a> · '
         '<a href="/pilot/release-checklist?format=json">Download JSON checklist</a></p>'

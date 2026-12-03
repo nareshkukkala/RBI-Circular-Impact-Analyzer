@@ -34,7 +34,7 @@ def configured_accounts(path):
         name, role, password = (entry.get(key) for key in ("name", "role", "password"))
         entities = entry.get("entities")
         if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", name)
-                or name in used or role not in {"analyst", "compliance", "product", "audit"}
+                or name in used or role not in {"analyst", "compliance", "product", "operations", "audit"}
                 or not isinstance(password, str) or len(password) < 12):
             raise ValueError("Provide unique account names, a valid role, and passwords of at least 12 characters.")
         identity = entry.get("identity")

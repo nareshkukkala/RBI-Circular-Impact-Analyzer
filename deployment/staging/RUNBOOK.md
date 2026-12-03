@@ -110,6 +110,20 @@ Before controlled-pilot sign-off, record a verified recovery/performance accepta
 
 Queue delay and manual-review rate are report-only until an approved release policy defines blocking thresholds. Readiness probes and failure-injection results are required, but this story does not invent an uptime SLO. Label deterministic local evidence separately from staging/provider evidence; local SQLite, fixture, or synthetic-load results do not claim managed PostgreSQL, object-store, AWS, or production behavior. A target miss, failed integrity/readiness check, missing recovery step, or unavailable mandatory metric blocks the checklist with its safe code, owner, remediation, and correlation ID. Story 6.4 owns any time-bounded exception and final release authorization.
 
+## Controlled pilot release decision
+
+The protected /pilot/release-checklist surface is also the record-only release ledger. Prepare a decision only after the current scenario, security, recovery/performance, integration, and audit projections are present. The prepared record binds the checklist fingerprint, exact workspace/entity scope, labelled evidence references, risks, rollback criteria, environment, actor identity, request/correlation IDs, and a production-blocked state.
+
+Record attestations sequentially as authenticated, immutable role decisions:
+
+1. Compliance records the evidence and risk acceptance.
+2. Product records the exact pilot scope and product risk acceptance.
+3. Operations records operational readiness and rollback ownership.
+
+Operations may approve only after all three attestations exist and every mandatory checklist blocker is absent or covered by a valid, unexpired exception. An exception must name its authenticated owner and role, rationale, compensating control, risk treatment, rollback criteria, correlation ID, and expiry. Expired, malformed, cross-workspace, or unowned exceptions never authorize release. Approval is idempotent and concurrency-safe; a changed checklist fingerprint or stale revision is a conflict.
+
+All decisions and actions are append-only. Use the record-only actions approve, reject, rollback, and withdraw to preserve actor, reason, environment, correlation, exact scope, external-write-stop confirmation, and recovery/rollback evidence. These actions do not execute a rollback, grant production access, stop a provider, or create an external write. Production remains blocked until the approved release authority separately performs the operator-owned cutover.
+
 ## Jira sandbox configuration
 
 Jira sandbox configuration is workspace-scoped and available only to a workspace-wide Product administrator at `/settings/jira`. Provide an HTTPS `*.atlassian.net` site that is present in the explicit `RBI_JIRA_SANDBOX_ALLOWLIST`, the project key, the issue type, and the opaque provider secret reference. The application resolves the matching provider-injected credential and `RBI_JIRA_CREDENTIAL_VERSION` server-side; never enter, print, or copy a Jira token, authorization header, request body, or provider response.

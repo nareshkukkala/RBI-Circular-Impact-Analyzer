@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 
 
-CURRENT_SCHEMA_VERSION = 16
+CURRENT_SCHEMA_VERSION = 17
 REQUIRED_TABLES = frozenset({
     "schema_migrations", "source", "supplied_source_link", "workspace_identity",
     "assessment_revision", "catalog_revision", "pilot_observation", "artifact",
@@ -15,7 +15,7 @@ REQUIRED_TABLES = frozenset({
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision",
     "scenario_manifest", "scenario_run", "security_acceptance_manifest", "security_acceptance_result",
-    "recovery_performance_acceptance",
+    "recovery_performance_acceptance", "pilot_release_decision", "pilot_release_attestation", "pilot_release_exception",
 })
 REQUIRED_COLUMNS = {
     "schema_migrations": {"version", "name", "applied_at"},
@@ -51,6 +51,9 @@ REQUIRED_COLUMNS = {
     "security_acceptance_manifest": {"id", "manifest_id", "workspace_key", "version", "digest", "evidence_mode", "scope", "manifest", "actor_ref", "request_id", "created_at"},
     "security_acceptance_result": {"id", "result_id", "manifest_id", "manifest_version", "workspace_key", "test_id", "control_code", "category", "mandatory", "expected_outcome", "outcome", "evidence_source", "correlation_id", "actor_ref", "timestamp", "audit_code", "audit_recorded", "disclosed", "owner", "next_action", "result_fingerprint", "result", "created_at"},
     "recovery_performance_acceptance": {"id", "acceptance_id", "workspace_key", "recovery_source", "performance_source", "status", "recovery", "performance", "comparison", "owner", "remediation", "correlation_id", "fingerprint", "actor_ref", "request_id", "created_at"},
+    "pilot_release_decision": {"id", "decision_id", "workspace_key", "revision", "state", "checklist_fingerprint", "checklist", "scope", "evidence_references", "risks", "rollback_criteria", "actor_ref", "actor_role", "reason", "environment", "external_write_stop", "recovery_evidence", "correlation_id", "request_id", "created_at"},
+    "pilot_release_attestation": {"id", "attestation_id", "decision_id", "workspace_key", "role", "actor_ref", "rationale", "fingerprint", "correlation_id", "request_id", "created_at"},
+    "pilot_release_exception": {"id", "exception_id", "decision_id", "workspace_key", "blocker_code", "owner_ref", "owner_role", "rationale", "compensating_control", "risk_treatment", "expires_at", "rollback_criteria", "correlation_id", "request_id", "created_at"},
 }
 REQUIRED_INDEXES = {
     "source": {"source_final_url_idx", "source_workspace_idx", "source_parse_result_idx"},
@@ -83,6 +86,9 @@ REQUIRED_INDEXES = {
     "security_acceptance_manifest": {"security_acceptance_manifest_workspace_idx", "security_acceptance_manifest_identity_idx"},
     "security_acceptance_result": {"security_acceptance_result_workspace_idx", "security_acceptance_result_manifest_idx", "security_acceptance_result_identity_idx"},
     "recovery_performance_acceptance": {"recovery_performance_acceptance_workspace_idx", "recovery_performance_acceptance_identity_idx"},
+    "pilot_release_decision": {"pilot_release_decision_workspace_idx", "pilot_release_decision_identity_idx", "pilot_release_decision_request_idx"},
+    "pilot_release_attestation": {"pilot_release_attestation_decision_idx", "pilot_release_attestation_identity_idx"},
+    "pilot_release_exception": {"pilot_release_exception_decision_idx", "pilot_release_exception_identity_idx"},
 }
 
 
@@ -299,7 +305,7 @@ SQLITE_MEMBERSHIP_MIGRATION = Migration(
             workspace_key TEXT NOT NULL,
             identity_ref TEXT NOT NULL,
             issuer TEXT NOT NULL,
-            role TEXT NOT NULL CHECK (role IN ('analyst', 'compliance', 'product', 'audit')),
+            role TEXT NOT NULL CHECK (role IN ('analyst', 'compliance', 'product', 'operations', 'audit')),
             grants TEXT,
             active INTEGER NOT NULL CHECK (active IN (0, 1)),
             version INTEGER NOT NULL CHECK (version >= 1),
@@ -1060,6 +1066,156 @@ POSTGRES_RECOVERY_PERFORMANCE_MIGRATION = Migration(
 )
 
 
+SQLITE_PILOT_RELEASE_MIGRATION = Migration(
+    17,
+    "controlled_pilot_release_ledger",
+    (
+        """CREATE TABLE IF NOT EXISTS pilot_release_decision (
+            id INTEGER PRIMARY KEY,
+            decision_id TEXT NOT NULL,
+            workspace_key TEXT NOT NULL,
+            revision INTEGER NOT NULL CHECK (revision >= 1),
+            state TEXT NOT NULL CHECK (state IN ('prepared', 'approved', 'rejected', 'rolled_back', 'withdrawn')),
+            checklist_fingerprint TEXT NOT NULL,
+            checklist TEXT NOT NULL,
+            scope TEXT NOT NULL,
+            evidence_references TEXT NOT NULL,
+            risks TEXT NOT NULL,
+            rollback_criteria TEXT NOT NULL,
+            actor_ref TEXT NOT NULL,
+            actor_role TEXT NOT NULL CHECK (actor_role IN ('compliance', 'product', 'operations')),
+            reason TEXT NOT NULL,
+            environment TEXT NOT NULL,
+            external_write_stop INTEGER NOT NULL CHECK (external_write_stop IN (0, 1)),
+            recovery_evidence TEXT,
+            correlation_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, decision_id, revision),
+            UNIQUE (workspace_key, decision_id, state, revision)
+        )""",
+        "CREATE INDEX IF NOT EXISTS pilot_release_decision_workspace_idx ON pilot_release_decision(workspace_key, created_at)",
+        "CREATE INDEX IF NOT EXISTS pilot_release_decision_identity_idx ON pilot_release_decision(workspace_key, decision_id, revision)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS pilot_release_decision_request_idx ON pilot_release_decision(workspace_key, request_id)",
+        """CREATE TABLE IF NOT EXISTS pilot_release_attestation (
+            id INTEGER PRIMARY KEY,
+            attestation_id TEXT NOT NULL UNIQUE,
+            decision_id TEXT NOT NULL,
+            workspace_key TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('compliance', 'product', 'operations')),
+            actor_ref TEXT NOT NULL,
+            rationale TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            correlation_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, decision_id, role)
+        )""",
+        "CREATE INDEX IF NOT EXISTS pilot_release_attestation_decision_idx ON pilot_release_attestation(workspace_key, decision_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS pilot_release_attestation_identity_idx ON pilot_release_attestation(workspace_key, actor_ref, created_at)",
+        """CREATE TABLE IF NOT EXISTS pilot_release_exception (
+            id INTEGER PRIMARY KEY,
+            exception_id TEXT NOT NULL UNIQUE,
+            decision_id TEXT NOT NULL,
+            workspace_key TEXT NOT NULL,
+            blocker_code TEXT NOT NULL,
+            owner_ref TEXT NOT NULL,
+            owner_role TEXT NOT NULL CHECK (owner_role IN ('compliance', 'product', 'operations')),
+            rationale TEXT NOT NULL,
+            compensating_control TEXT NOT NULL,
+            risk_treatment TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            rollback_criteria TEXT NOT NULL,
+            correlation_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (workspace_key, decision_id, blocker_code)
+        )""",
+        "CREATE INDEX IF NOT EXISTS pilot_release_exception_decision_idx ON pilot_release_exception(workspace_key, decision_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS pilot_release_exception_identity_idx ON pilot_release_exception(workspace_key, owner_ref, expires_at)",
+        """CREATE TRIGGER IF NOT EXISTS pilot_release_decision_immutable_update
+           BEFORE UPDATE ON pilot_release_decision
+           BEGIN SELECT RAISE(ABORT, 'pilot release decision history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS pilot_release_decision_immutable_delete
+           BEFORE DELETE ON pilot_release_decision
+           BEGIN SELECT RAISE(ABORT, 'pilot release decision history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS pilot_release_attestation_immutable_update
+           BEFORE UPDATE ON pilot_release_attestation
+           BEGIN SELECT RAISE(ABORT, 'pilot release attestations are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS pilot_release_attestation_immutable_delete
+           BEFORE DELETE ON pilot_release_attestation
+           BEGIN SELECT RAISE(ABORT, 'pilot release attestations are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS pilot_release_exception_immutable_update
+           BEFORE UPDATE ON pilot_release_exception
+           BEGIN SELECT RAISE(ABORT, 'pilot release exceptions are immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS pilot_release_exception_immutable_delete
+           BEFORE DELETE ON pilot_release_exception
+           BEGIN SELECT RAISE(ABORT, 'pilot release exceptions are immutable'); END""",
+        "ALTER TABLE workspace_membership RENAME TO workspace_membership_legacy",
+        """CREATE TABLE workspace_membership (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            identity_ref TEXT NOT NULL,
+            issuer TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('analyst', 'compliance', 'product', 'operations', 'audit')),
+            grants TEXT,
+            active INTEGER NOT NULL CHECK (active IN (0, 1)),
+            version INTEGER NOT NULL CHECK (version >= 1),
+            previous_id INTEGER,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            actor_ref TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            UNIQUE (workspace_key, identity_ref, version)
+        )""",
+        """INSERT INTO workspace_membership
+            (id, workspace_key, identity_ref, issuer, role, grants, active, version, previous_id,
+             created_at, updated_at, actor_ref, reason)
+            SELECT id, workspace_key, identity_ref, issuer, role, grants, active, version, previous_id,
+                   created_at, updated_at, actor_ref, reason
+            FROM workspace_membership_legacy""",
+        "DROP TABLE workspace_membership_legacy",
+        "CREATE INDEX IF NOT EXISTS workspace_membership_identity_idx ON workspace_membership(workspace_key, identity_ref, version)",
+        "CREATE INDEX IF NOT EXISTS workspace_membership_active_idx ON workspace_membership(workspace_key, identity_ref, active)",
+        """CREATE TRIGGER IF NOT EXISTS workspace_membership_immutable_update
+           BEFORE UPDATE ON workspace_membership
+           BEGIN SELECT RAISE(ABORT, 'membership history is immutable'); END""",
+        """CREATE TRIGGER IF NOT EXISTS workspace_membership_immutable_delete
+           BEFORE DELETE ON workspace_membership
+           BEGIN SELECT RAISE(ABORT, 'membership history is immutable'); END""",
+    ),
+)
+
+
+POSTGRES_PILOT_RELEASE_MIGRATION = Migration(
+    SQLITE_PILOT_RELEASE_MIGRATION.version,
+    SQLITE_PILOT_RELEASE_MIGRATION.name,
+    tuple(statement for statement in _postgresize(SQLITE_PILOT_RELEASE_MIGRATION).statements
+          if not statement.startswith("CREATE TRIGGER")
+          and not statement.startswith("ALTER TABLE workspace_membership")
+          and not statement.startswith("DROP TABLE workspace_membership_legacy")) + (
+        "ALTER TABLE workspace_membership DROP CONSTRAINT IF EXISTS workspace_membership_role_check",
+        "ALTER TABLE workspace_membership ADD CONSTRAINT workspace_membership_role_check CHECK (role IN ('analyst', 'compliance', 'product', 'operations', 'audit'))",
+        """CREATE OR REPLACE FUNCTION pilot_release_history_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'pilot release history is immutable'; END; $$""",
+        """CREATE TRIGGER pilot_release_decision_immutable
+           BEFORE UPDATE OR DELETE ON pilot_release_decision
+           FOR EACH ROW EXECUTE FUNCTION pilot_release_history_immutable()""",
+        """CREATE TRIGGER pilot_release_attestation_immutable
+           BEFORE UPDATE OR DELETE ON pilot_release_attestation
+           FOR EACH ROW EXECUTE FUNCTION pilot_release_history_immutable()""",
+        """CREATE TRIGGER pilot_release_exception_immutable
+           BEFORE UPDATE OR DELETE ON pilot_release_exception
+           FOR EACH ROW EXECUTE FUNCTION pilot_release_history_immutable()""",
+        """CREATE OR REPLACE FUNCTION workspace_membership_history_immutable() RETURNS trigger
+           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'membership history is immutable'; END; $$""",
+        """CREATE TRIGGER workspace_membership_immutable
+           BEFORE UPDATE OR DELETE ON workspace_membership
+           FOR EACH ROW EXECUTE FUNCTION workspace_membership_history_immutable()""",
+    ),
+)
+
+
 def _execute(connection, statement, params=()):
     return connection.execute(statement, params)
 
@@ -1164,17 +1320,17 @@ def _commit(connection):
 
 def _dialect_migration(dialect):
     if dialect == "sqlite":
-        return SQLITE_RECOVERY_PERFORMANCE_MIGRATION
+        return SQLITE_PILOT_RELEASE_MIGRATION
     if dialect == "postgres":
-        return POSTGRES_RECOVERY_PERFORMANCE_MIGRATION
+        return POSTGRES_PILOT_RELEASE_MIGRATION
     raise MigrationError("unsupported database dialect")
 
 
 def _dialect_migrations(dialect):
     if dialect == "sqlite":
-        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION, SQLITE_SECURITY_ACCEPTANCE_MIGRATION, SQLITE_RECOVERY_PERFORMANCE_MIGRATION)
+        return (SQLITE_MIGRATION, SQLITE_ARTIFACT_MIGRATION, SQLITE_RETENTION_MIGRATION, SQLITE_RECOVERY_MIGRATION, SQLITE_MEMBERSHIP_MIGRATION, SQLITE_DURABLE_JOBS_MIGRATION, SQLITE_JOB_FINGERPRINT_MIGRATION, SQLITE_JOB_RETRY_MIGRATION, SQLITE_EVIDENCE_SAFETY_MIGRATION, SQLITE_PROCESSING_MONITORING_MIGRATION, SQLITE_JIRA_INTEGRATION_MIGRATION, SQLITE_JIRA_DISPATCH_MIGRATION, SQLITE_JIRA_RECONCILIATION_MIGRATION, SQLITE_SCENARIO_VALIDATION_MIGRATION, SQLITE_SECURITY_ACCEPTANCE_MIGRATION, SQLITE_RECOVERY_PERFORMANCE_MIGRATION, SQLITE_PILOT_RELEASE_MIGRATION)
     if dialect == "postgres":
-        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION, POSTGRES_SECURITY_ACCEPTANCE_MIGRATION, POSTGRES_RECOVERY_PERFORMANCE_MIGRATION)
+        return (POSTGRES_MIGRATION, POSTGRES_ARTIFACT_MIGRATION, POSTGRES_RETENTION_MIGRATION, POSTGRES_RECOVERY_MIGRATION, POSTGRES_MEMBERSHIP_MIGRATION, POSTGRES_DURABLE_JOBS_MIGRATION, POSTGRES_JOB_FINGERPRINT_MIGRATION, POSTGRES_JOB_RETRY_MIGRATION, POSTGRES_EVIDENCE_SAFETY_MIGRATION, POSTGRES_PROCESSING_MONITORING_MIGRATION, POSTGRES_JIRA_INTEGRATION_MIGRATION, POSTGRES_JIRA_DISPATCH_MIGRATION, POSTGRES_JIRA_RECONCILIATION_MIGRATION, POSTGRES_SCENARIO_VALIDATION_MIGRATION, POSTGRES_SECURITY_ACCEPTANCE_MIGRATION, POSTGRES_RECOVERY_PERFORMANCE_MIGRATION, POSTGRES_PILOT_RELEASE_MIGRATION)
     raise MigrationError("unsupported database dialect")
 
 

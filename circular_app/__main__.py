@@ -23,6 +23,7 @@ from .pilot import Pilot
 from .scenarios import ScenarioError, ScenarioService
 from .security_acceptance import SecurityAcceptanceError, SecurityAcceptanceService
 from .recovery_performance import RecoveryPerformanceError, RecoveryPerformanceService
+from .pilot_release import PilotReleaseError, PilotReleaseService
 from .memberships import MembershipError, MembershipStore
 from .inspection import source_view
 from . import workspace
@@ -43,6 +44,7 @@ REQUIRED_RUNTIME_TABLES = frozenset({
     "jira_creation_intent", "jira_dispatch_attempt", "jira_dispatch_outcome", "jira_dispatch_audit",
     "jira_reconciliation_evidence", "jira_reconciliation_decision", "scenario_manifest", "scenario_run",
     "security_acceptance_manifest", "security_acceptance_result", "recovery_performance_acceptance",
+    "pilot_release_decision", "pilot_release_attestation", "pilot_release_exception",
 })
 
 
@@ -50,7 +52,7 @@ def page(title, body, show_logout=True, role=None):
     logout_link = '<a href="/logout" style="float:right;margin-left:16px;">Sign out</a>' if show_logout else ''
     role_badge = ''
     if role:
-        colors = {"analyst": "#3b3a8f", "compliance": "#814507", "product": "#256029", "audit": "#6b46c1"}
+        colors = {"analyst": "#3b3a8f", "compliance": "#814507", "product": "#256029", "operations": "#9a3412", "audit": "#6b46c1"}
         color = colors.get(role, "#3b3a8f")
         role_badge = f'<span style="float:right;margin-left:16px;background:{color};color:white;padding:4px 10px;border-radius:4px;font-size:12px;font-weight:600;">{role.upper()}</span>'
     return f"""<!doctype html>
@@ -282,6 +284,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
     base_catalog, base_pilot = Catalog(store), Pilot(store)
     base_security = SecurityAcceptanceService(store)
     base_recovery_performance = RecoveryPerformanceService(store)
+    base_pilot_release = PilotReleaseService(store)
     base_scenarios = ScenarioService(store)
     base_memberships = MembershipStore(store)
     base_jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
@@ -302,7 +305,9 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         selection_fields = None
         store = base_workflow.store
         workflow = base_workflow
-        catalog, pilot, scenarios, security, recovery_performance = base_catalog, base_pilot, base_scenarios, base_security, base_recovery_performance
+        catalog, pilot, scenarios, security, recovery_performance, pilot_release = (
+            base_catalog, base_pilot, base_scenarios, base_security, base_recovery_performance, base_pilot_release
+        )
         memberships = base_memberships
         jobs = base_jobs
 
@@ -428,6 +433,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
             catalog, pilot = Catalog(store), Pilot(store)
             security = SecurityAcceptanceService(store)
             recovery_performance = RecoveryPerformanceService(store)
+            pilot_release = PilotReleaseService(store)
             scenarios = ScenarioService(store)
             memberships = MembershipStore(store)
             jobs = DurableJobService(store, publisher=job_publisher, logger=logger)
@@ -678,6 +684,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
         if path == "/pilot/release-checklist":
             if restricted:
                 return respond("404 Not Found")
+            manifest_id = version = security_manifest_id = security_version = recovery_performance_id = None
             if method == "GET":
                 try:
                     filters = workspace.values(parse_qs(env.get("QUERY_STRING", ""), max_num_fields=6))
@@ -693,6 +700,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     )
                 except (ValueError, ScenarioError, AuthorizationDenied, RecoveryPerformanceError):
                     return respond("404 Not Found")
+                decision = pilot_release.latest(context=context)
+                checklist["release_decision"] = decision
                 if filters.get("format") == "json" or "application/json" in env.get("HTTP_ACCEPT", ""):
                     return respond("200 OK", json.dumps(checklist, ensure_ascii=False, sort_keys=True).encode(),
                                    "application/json; charset=utf-8")
@@ -702,15 +711,68 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         recovery_performance=recovery_performance,
                         manifest_id=manifest_id, version=version,
                         security_manifest_id=security_manifest_id, security_version=security_version,
-                        recovery_performance_id=recovery_performance_id,
+                        recovery_performance_id=recovery_performance_id, pilot_release=pilot_release,
+                        decision_id=filters.get("decision_id") or (decision or {}).get("decision_id"),
                     ), role=user_role))
             if method == "POST":
-                if actor not in {"compliance", "product"}:
+                if actor not in {"compliance", "product", "operations"}:
                     return respond("403 Forbidden")
                 try:
                     fields = urlencoded(env, 300000)
                     if not compare_digest(fields.get("token", "").encode(), csrf.encode()):
                         raise PermissionError
+                    release_action = fields.get("release_action")
+                    if release_action:
+                        if release_action == "prepare":
+                            release_checklist = json.loads(fields.get("release_checklist", "{}"))
+                            if not release_checklist.get("integration") and fields.get("integration_evidence"):
+                                release_checklist["integration"] = json.loads(fields["integration_evidence"])
+                            if not release_checklist.get("audit") and fields.get("audit_evidence"):
+                                release_checklist["audit"] = json.loads(fields["audit_evidence"])
+                            result = pilot_release.prepare(
+                                release_checklist,
+                                json.loads(fields.get("release_scope", "{}")),
+                                json.loads(fields.get("release_evidence", "[]")),
+                                risks=json.loads(fields.get("release_risks", "[]")),
+                                rollback_criteria=fields.get("rollback_criteria") or json.loads(fields.get("release_rollback_criteria", "null")),
+                                actor=actor, context=context,
+                                exceptions=json.loads(fields.get("release_exceptions", "[]")),
+                                request_id=request_marker, correlation_id=request_marker,
+                            )
+                        elif release_action == "attest":
+                            result = pilot_release.attest(
+                                fields.get("decision_id"), fields.get("attestation_role") or actor,
+                                fields.get("rationale"), context=context, request_id=request_marker,
+                                correlation_id=request_marker,
+                            )
+                        elif release_action == "approve":
+                            current_checklist = json.loads(fields["release_checklist"]) if fields.get("release_checklist") else None
+                            result = pilot_release.approve(
+                                fields.get("decision_id"), checklist=current_checklist, context=context,
+                                expected_revision=int(fields["expected_revision"]) if fields.get("expected_revision") else None,
+                                request_id=request_marker, correlation_id=request_marker,
+                            )
+                        elif release_action == "exception":
+                            result = pilot_release.record_exception(
+                                fields.get("decision_id"), json.loads(fields.get("exception", "{}")),
+                                context=context, request_id=request_marker,
+                            )
+                        elif release_action in {"reject", "rollback", "withdraw"}:
+                            result = pilot_release.transition(
+                                fields.get("decision_id"), release_action, fields.get("rationale"),
+                                context=context,
+                                expected_revision=int(fields["expected_revision"]) if fields.get("expected_revision") else None,
+                                environment=fields.get("environment") or "staging",
+                                external_write_stop=fields.get("external_write_stop") == "true",
+                                recovery_evidence=json.loads(fields["recovery_evidence"]) if fields.get("recovery_evidence") else None,
+                                request_id=request_marker, correlation_id=request_marker,
+                            )
+                        else:
+                            raise PilotReleaseError("The release action is invalid.", "invalid_transition")
+                        if fields.get("format") == "json" or "application/json" in env.get("HTTP_ACCEPT", ""):
+                            return respond("200 OK", json.dumps(result, ensure_ascii=False, sort_keys=True).encode(),
+                                           "application/json; charset=utf-8")
+                        return respond("303 See Other", extra=(("Location", "/pilot/release-checklist"),))
                     if fields.get("recovery_performance"):
                         evidence = json.loads(fields.get("recovery_performance", ""))
                         if not isinstance(evidence, dict):
@@ -731,7 +793,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         checklist = scenarios.run(manifest, actor, context=context, request_id=request_marker)
                 except PermissionError:
                     return respond("403 Forbidden")
-                except (ValueError, ScenarioError, IntakeError, AuthorizationDenied, RecoveryPerformanceError) as exc:
+                except (ValueError, ScenarioError, IntakeError, AuthorizationDenied, RecoveryPerformanceError, PilotReleaseError) as exc:
                     emit(logger, "scenario.validation", request_id=request_marker, outcome="failed",
                          failure_code=getattr(exc, "code", "scenario_invalid"))
                     return respond("422 Unprocessable Entity", page("Pilot release checklist",
@@ -740,7 +802,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                             recovery_performance=recovery_performance,
                             manifest_id=manifest_id, version=version,
                             security_manifest_id=security_manifest_id, security_version=security_version,
-                            recovery_performance_id=recovery_performance_id,
+                            recovery_performance_id=recovery_performance_id, pilot_release=pilot_release,
                         ), role=user_role))
                 if "control_count" in checklist:
                     emit(logger, "security.acceptance", request_id=request_marker, security_status=checklist["status"],
@@ -1146,7 +1208,7 @@ def main():
     db = args.data_dir / "workspace.sqlite3"
     db.touch(mode=0o600, exist_ok=True)
     password = token_urlsafe(18)
-    reviewers = {role: token_urlsafe(18) for role in ("compliance", "product")}
+    reviewers = {role: token_urlsafe(18) for role in ("compliance", "product", "operations")}
     with make_server("127.0.0.1", args.port, application(Store(db), password, reviewer_passwords=reviewers, named_accounts=accounts)) as server:
         print("WARNING: wsgiref is a development server; use circular_app.wsgi:app behind a supported WSGI server in production.", flush=True)
         print(f"http://127.0.0.1:{server.server_port}", flush=True)

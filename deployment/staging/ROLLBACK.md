@@ -4,6 +4,8 @@ Rollback restores the last known-good application/configuration pair. It is an o
 
 ## Trigger and evidence
 
+Before any provider action, record the Story 6.4 rollback or withdraw transition through the protected release checklist. The authenticated Operations actor must record the reason, exact pilot scope, environment, correlation ID, confirmation that external writes are stopped by the operator, and bounded recovery/rollback evidence. This ledger action is immutable and record-only; it does not execute AWS changes or delete data. Keep production access blocked until the release authority completes the separate rollback procedure and records its provider evidence.
+
 Start rollback when a release fails `/health/live`, `/health/ready`, authorization, audit visibility, or a representative synthetic workflow. Record the safe release commit, current and previous ECR digests, CloudFormation stack ID, UTC timestamps, probe results, and a correlation ID. Do not record passwords, tokens, secret values, document text, or request bodies.
 
 Before preparing the change set, retrieve the previous pair from the release evidence store:
@@ -86,10 +88,11 @@ Verify all of the following before promotion resumes:
 
 1. The previous immutable image digest is running and the new task definition is stable.
 2. HTTPS redirect and TLS behavior remain intact; no development server is publicly reachable.
-3. Analyst/compliance/product/audit authorization checks still enforce their existing boundaries.
+3. Analyst/compliance/product/operations/audit authorization checks still enforce their existing boundaries.
 4. Audit accounts can see approved revisions within the configured retention window and cannot mutate them.
 5. A synthetic source-to-assessment-to-approved-report flow completes without cross-workspace access.
 6. No workspace data, source revision, approval, audit record, object, database, key, queue message, or external write was deleted or duplicated.
 7. Logs contain only safe stage/outcome/correlation fields.
+8. The release ledger contains the rollback/withdrawal actor, reason, correlation, external-write-stop record, and recovery evidence, with no provider payload or document content.
 
 Record the verification evidence and correlation ID. If any check fails, stop promotion, keep the recovered release isolated, and open an incident for the Release, Runtime, Data, Security, and Operations owners.
