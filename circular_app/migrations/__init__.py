@@ -1151,6 +1151,12 @@ SQLITE_PILOT_RELEASE_MIGRATION = Migration(
         """CREATE TRIGGER IF NOT EXISTS pilot_release_exception_immutable_delete
            BEFORE DELETE ON pilot_release_exception
            BEGIN SELECT RAISE(ABORT, 'pilot release exceptions are immutable'); END""",
+        "DROP TRIGGER IF EXISTS workspace_membership_immutable_update",
+        "DROP TRIGGER IF EXISTS workspace_membership_immutable_delete",
+        "DROP TRIGGER IF EXISTS membership_audit_immutable_update",
+        "DROP TRIGGER IF EXISTS membership_audit_immutable_delete",
+        "PRAGMA foreign_keys = OFF",
+        "ALTER TABLE membership_audit RENAME TO membership_audit_legacy",
         "ALTER TABLE workspace_membership RENAME TO workspace_membership_legacy",
         """CREATE TABLE workspace_membership (
             id INTEGER PRIMARY KEY,
@@ -1161,7 +1167,7 @@ SQLITE_PILOT_RELEASE_MIGRATION = Migration(
             grants TEXT,
             active INTEGER NOT NULL CHECK (active IN (0, 1)),
             version INTEGER NOT NULL CHECK (version >= 1),
-            previous_id INTEGER,
+            previous_id INTEGER REFERENCES workspace_membership(id),
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             actor_ref TEXT NOT NULL,
@@ -1174,9 +1180,28 @@ SQLITE_PILOT_RELEASE_MIGRATION = Migration(
             SELECT id, workspace_key, identity_ref, issuer, role, grants, active, version, previous_id,
                    created_at, updated_at, actor_ref, reason
             FROM workspace_membership_legacy""",
+        """CREATE TABLE membership_audit (
+            id INTEGER PRIMARY KEY,
+            workspace_key TEXT NOT NULL,
+            membership_id INTEGER NOT NULL REFERENCES workspace_membership(id),
+            identity_ref TEXT NOT NULL,
+            issuer TEXT NOT NULL,
+            action TEXT NOT NULL CHECK (action IN ('added', 'updated', 'deactivated', 'reactivated', 'legacy_bootstrap')),
+            actor_ref TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """INSERT INTO membership_audit
+            (id, workspace_key, membership_id, identity_ref, issuer, action, actor_ref, reason, request_id, created_at)
+            SELECT id, workspace_key, membership_id, identity_ref, issuer, action, actor_ref, reason, request_id, created_at
+            FROM membership_audit_legacy""",
+        "DROP TABLE membership_audit_legacy",
         "DROP TABLE workspace_membership_legacy",
+        "PRAGMA foreign_keys = ON",
         "CREATE INDEX IF NOT EXISTS workspace_membership_identity_idx ON workspace_membership(workspace_key, identity_ref, version)",
         "CREATE INDEX IF NOT EXISTS workspace_membership_active_idx ON workspace_membership(workspace_key, identity_ref, active)",
+        "CREATE INDEX IF NOT EXISTS membership_audit_identity_idx ON membership_audit(workspace_key, identity_ref, created_at)",
         """CREATE TRIGGER IF NOT EXISTS workspace_membership_immutable_update
            BEFORE UPDATE ON workspace_membership
            BEGIN SELECT RAISE(ABORT, 'membership history is immutable'); END""",
@@ -1192,7 +1217,15 @@ POSTGRES_PILOT_RELEASE_MIGRATION = Migration(
     SQLITE_PILOT_RELEASE_MIGRATION.name,
     tuple(statement for statement in _postgresize(SQLITE_PILOT_RELEASE_MIGRATION).statements
           if not statement.startswith("CREATE TRIGGER")
+          and not statement.startswith("DROP TRIGGER")
+          and not statement.startswith("PRAGMA foreign_keys")
+          and not statement.startswith("ALTER TABLE membership_audit")
           and not statement.startswith("ALTER TABLE workspace_membership")
+          and not statement.startswith("CREATE TABLE workspace_membership")
+          and not statement.startswith("INSERT INTO workspace_membership")
+          and not statement.startswith("CREATE TABLE membership_audit")
+          and not statement.startswith("INSERT INTO membership_audit")
+          and not statement.startswith("DROP TABLE membership_audit_legacy")
           and not statement.startswith("DROP TABLE workspace_membership_legacy")) + (
         "ALTER TABLE workspace_membership DROP CONSTRAINT IF EXISTS workspace_membership_role_check",
         "ALTER TABLE workspace_membership ADD CONSTRAINT workspace_membership_role_check CHECK (role IN ('analyst', 'compliance', 'product', 'operations', 'audit'))",
@@ -1207,11 +1240,6 @@ POSTGRES_PILOT_RELEASE_MIGRATION = Migration(
         """CREATE TRIGGER pilot_release_exception_immutable
            BEFORE UPDATE OR DELETE ON pilot_release_exception
            FOR EACH ROW EXECUTE FUNCTION pilot_release_history_immutable()""",
-        """CREATE OR REPLACE FUNCTION workspace_membership_history_immutable() RETURNS trigger
-           LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'membership history is immutable'; END; $$""",
-        """CREATE TRIGGER workspace_membership_immutable
-           BEFORE UPDATE OR DELETE ON workspace_membership
-           FOR EACH ROW EXECUTE FUNCTION workspace_membership_history_immutable()""",
     ),
 )
 

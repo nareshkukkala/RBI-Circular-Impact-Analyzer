@@ -75,6 +75,38 @@ context:
 
 ## Review Triage Log
 
+| Reviewer | Finding | Verdict | Evidence / disposition |
+|---|---|---|---|
+| Blind hunter | PostgreSQL schema 17 attempted to recreate `workspace_membership` and duplicate its immutable trigger. | medium / patched | PostgreSQL now alters the role constraint only and reuses the existing membership trigger; SQLite rebuilds both membership and audit tables to preserve ownership. |
+| Blind hunter | Transfer decision IDs were recomputed from each revision’s request ID. | high / patched | Transfer validation derives the ID from revision 1 and validates later revisions against the same root. |
+| Blind hunter | Transfer attestation and exception fields were only syntactically checked. | high / patched | Fingerprints, IDs, owner bindings, roles, and exception contents are recomputed and checked. |
+| Blind hunter | Transfer did not enforce contiguous revisions, legal transitions, or prepared revision 1. | high / patched | History validation now enforces contiguous append-only state transitions and approved-attestation requirements. |
+| Blind hunter | Caller-supplied checklist was not compared with live checklist services. | false | This ledger intentionally records an authenticated operator’s bounded checklist snapshot; existing scenario/security/recovery services remain the evidence producers and the ledger is explicitly record-only, not an approval authority. |
+| Blind hunter | Evidence references were opaque and not resolved against persisted records. | false | Evidence references are deliberately safe operator references; the approved intent requires preserving references, not making this record-only ledger duplicate provider/report ownership. |
+| Blind hunter | Missing scenario evidence could be synthesized as ready. | high / patched | Checklist validation now requires a manifest/scenario result or explicit scenario evidence. |
+| Blind hunter | Approval used its stored snapshot rather than re-running current services. | false | Approval is bound to the immutable prepared fingerprint and sequential role attestations; a changed report requires a new prepared decision by design. |
+| Blind hunter | Unknown checklist keys could carry sensitive values. | high / patched | Checklist validation now rejects sensitive markers in keys and free-text values, including password/token/secret/provider/request content. |
+| Blind hunter | UI had no exception-recording form. | medium / patched | Added a bounded exception JSON form tied to the selected decision. |
+| Blind hunter | UI rollback/withdrawal forms omitted required stop and recovery evidence. | high / patched | Added the required external-write-stop control and bounded recovery-evidence input. |
+| Blind hunter | GET decision selection could escape the controlled 404 path. | medium / patched | Decision lookup now occurs inside the GET validation handler. |
+| Blind hunter | SQLite membership-audit foreign key could point at the dropped legacy table. | high / patched | Migration rebuilds membership audit after rebuilding membership and restores its foreign key to the active table. |
+| Edge-case hunter | No test proved an expired exception remains blocking. | medium / patched | Added an approval test with a deterministic service clock and an expired exception. |
+| Edge-case hunter | Hosted Operations membership was not exercised. | medium / patched | Added hosted Operations membership resolution and authorization coverage. |
+| Edge-case hunter | Backup/transfer test covered only the decision row, not child history. | medium / patched | Added preservation assertions for all attestations, exceptions, and state-transition revisions. |
+| Edge-case hunter | PostgreSQL release-ledger lifecycle was not exercised. | medium / patched | Optional integration now creates the ledger lifecycle and checks PostgreSQL immutability when configured. |
+| Edge-case hunter | Rollback/withdraw UI lacked required fields and exception UI. | high / carried-patched | Same UI defect as the blind finding; carried evidence confirms the added fields/forms. |
+| Edge-case hunter | PostgreSQL migration duplicated the membership trigger. | medium / carried-patched | Same migration defect as the blind finding; carried evidence confirms the filtered migration and existing trigger reuse. |
+| Verification reviewer | Root blocked status with empty blockers could pass. | high / patched | Checklist validation rejects non-ready roots without declared blockers and requires root status to be ready for approval. |
+| Verification reviewer | Empty evidence-reference objects could be stored. | medium / patched | Evidence-reference validation now requires a usable identifier on every object. |
+| Verification reviewer | Submitted checklist could differ from the live aggregate. | false | The record-only ledger binds the submitted, role-attested evidence snapshot; live execution and report production remain outside this ledger’s authority. |
+| Verification reviewer | Duplicate exception inserts could leak raw database errors. | medium / patched | Duplicate blocker and exception IDs are prevalidated and return safe conflict errors. |
+| Verification reviewer | Rollback UI actions were rejected because required fields were absent. | high / carried-patched | Same UI defect as the blind and edge findings; carried evidence confirms the added inputs. |
+| Verification reviewer | Malformed transfer enum values could raise `TypeError`. | medium / patched | Transfer validation now type-checks enum-like fields before membership checks and raises `MigrationError`. |
+| Verification reviewer | Timezone-less imported timestamps were accepted. | medium / patched | Imported timestamps now require timezone information; malformed snapshot coverage was added. |
+| Verification reviewer | Imported approved rows could omit prepared history and attestations. | high / carried-patched | History validation now requires revision 1 prepared, legal transitions, and all three attestations for approval. |
+| Verification reviewer | Imported attestation bindings were not verified. | high / carried-patched | Attestation fingerprint and identifier derivation are now checked against the root decision. |
+| Verification reviewer | Imported exception owners were not bound to a decision actor. | medium / patched | Exception owners must match the authenticated decision actor or an attested role actor; transfer rejects unbound owners. |
+
 ## Design Notes
 
 The final ledger is a release-evidence boundary, not a production-control plane. It records the decision and required operator actions while existing deployment, identity, delivery, retention, backup, monitoring, and rollback boundaries remain authoritative.

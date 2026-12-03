@@ -48,6 +48,10 @@ def _now():
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
+def _created_at():
+    return _now().isoformat().replace("+00:00", "Z")
+
+
 def _timestamp(value):
     if not isinstance(value, str) or not value or len(value) > 64:
         raise PilotReleaseError("The timestamp is invalid.", "release_invalid")
@@ -61,7 +65,8 @@ def _timestamp(value):
 
 
 def _safe_text(value, field, maximum=2048, pattern=TEXT):
-    if not isinstance(value, str) or not value or len(value) > maximum or any(ord(char) < 32 for char in value):
+    if (not isinstance(value, str) or not value or len(value) > maximum
+            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in value)):
         raise PilotReleaseError(f"The release {field} is invalid.", "release_invalid")
     if pattern is not None and not pattern.fullmatch(value):
         raise PilotReleaseError(f"The release {field} is invalid.", "release_invalid")
@@ -82,7 +87,11 @@ def _contains_forbidden(value):
         return any(_contains_forbidden(item) for item in value)
     if isinstance(value, str):
         lowered = value.casefold()
-        return any(marker in lowered for marker in ("-----begin ", "authorization: bearer", "request body"))
+        return any(marker in lowered for marker in (
+            "-----begin ", "authorization: bearer", "request body", "request payload", "request text",
+            "provider payload", "provider response", "provider request", "password", "token", "secret",
+            "credential", "prompt:", "document:",
+        ))
     return False
 
 
@@ -147,7 +156,7 @@ def _evidence_references(value):
     for item in value:
         if isinstance(item, str):
             normalized.append({"id": _safe_code(item, "evidence reference")})
-        elif isinstance(item, dict) and set(item) <= {"id", "kind", "source", "label"}:
+        elif isinstance(item, dict) and item.get("id") and set(item) <= {"id", "kind", "source", "label"}:
             normalized.append({
                 key: _safe_code(item_value, "evidence reference") if key in {"id", "kind"}
                 else _safe_text(item_value, "evidence reference", 512)
@@ -183,6 +192,21 @@ def validate_checklist(checklist, workspace_key):
     _bounded_json(checklist, "checklist")
     if checklist.get("workspace_key") not in (None, workspace_key):
         raise PilotReleaseError("The checklist belongs to another workspace.", "scope_denied")
+    root_status = checklist.get("status")
+    declared_root_blockers = checklist.get("blockers")
+    if root_status not in {"ready", "blocked", "incomplete"} or not isinstance(declared_root_blockers, list):
+        raise PilotReleaseError("The checklist root status is invalid.", "checklist_invalid")
+    if root_status != "ready" and not declared_root_blockers:
+        raise PilotReleaseError("A non-ready checklist must declare blockers.", "checklist_invalid")
+    explicit_scenario = checklist.get("scenario")
+    if explicit_scenario is not None:
+        if not isinstance(explicit_scenario, dict) or not (
+                explicit_scenario.get("manifest") or explicit_scenario.get("evidence")
+                or explicit_scenario.get("scenarios")):
+            raise PilotReleaseError("Scenario evidence is required.", "scenario_evidence_missing")
+    elif not (isinstance(checklist.get("manifest"), dict) and checklist.get("manifest")
+              and isinstance(checklist.get("scenarios"), list) and checklist.get("scenarios")):
+        raise PilotReleaseError("Scenario manifest and evidence are required.", "scenario_evidence_missing")
     normalized = dict(checklist)
     blockers = []
     if isinstance(checklist.get("scenario"), dict):
@@ -247,9 +271,15 @@ def validate_exception(value, workspace_key, owner_ref=None, owner_role=None):
         "rollback_criteria": _safe_text(value.get("rollback_criteria"), "rollback criteria"),
         "correlation_id": _safe_code(value.get("correlation_id"), "correlation ID"),
     }
-    if normalized["exception_id"] is not None:
-        if not isinstance(normalized["exception_id"], str) or not re.fullmatch(r"pex_[a-f0-9]{32}\Z", normalized["exception_id"]):
-            raise PilotReleaseError("The release exception identifier is invalid.", "exception_invalid")
+    expected_exception_id = "pex_" + hashlib.sha256(_canonical({
+        key: normalized[key] for key in (
+            "blocker_code", "owner_ref", "owner_role", "rationale", "compensating_control",
+            "risk_treatment", "expires_at", "rollback_criteria", "correlation_id",
+        )
+    }).encode()).hexdigest()[:32]
+    if normalized["exception_id"] is not None and normalized["exception_id"] != expected_exception_id:
+        raise PilotReleaseError("The release exception identifier is invalid.", "exception_invalid")
+    normalized["exception_id"] = expected_exception_id
     return normalized
 
 
@@ -354,6 +384,7 @@ class PilotReleaseService:
         _bounded_json(criteria, "rollback criteria", 10000)
         request_id = request_id if isinstance(request_id, str) and REQUEST_ID.fullmatch(request_id) else token_hex(16)
         correlation_id = _safe_code(correlation_id or request_id, "correlation ID")
+        created_at = _created_at()
         decision_basis = {
             "checklist": normalized_checklist, "scope": normalized_scope, "evidence_references": evidence,
             "risks": normalized_risks, "rollback_criteria": criteria,
@@ -363,8 +394,28 @@ class PilotReleaseService:
             "basis": fingerprint, "request_id": request_id,
         }).encode()).hexdigest()[:32]
         exception_values = []
+        exception_ids = set()
+        exception_blockers = set()
         for value in exceptions or []:
-            exception_values.append(validate_exception(value, self.workspace_key, current.identity_ref, current.role))
+            normalized_exception = validate_exception(value, self.workspace_key, current.identity_ref, current.role)
+            exception_id = normalized_exception["exception_id"] or "pex_" + hashlib.sha256(
+                _canonical({key: value for key, value in normalized_exception.items() if key != "exception_id"}).encode()
+            ).hexdigest()[:32]
+            if normalized_exception["blocker_code"] in exception_blockers or exception_id in exception_ids:
+                raise PilotReleaseError("The release exception is duplicated.", "exception_conflict")
+            existing_exception = self.store.connect()
+            try:
+                existing = existing_exception.execute(
+                    "SELECT decision_id FROM pilot_release_exception WHERE workspace_key=? AND exception_id=?",
+                    (self.workspace_key, exception_id),
+                ).fetchone()
+            finally:
+                existing_exception.close()
+            if existing:
+                raise PilotReleaseError("The release exception identifier is already in use.", "exception_conflict")
+            exception_ids.add(exception_id)
+            exception_blockers.add(normalized_exception["blocker_code"])
+            exception_values.append(normalized_exception)
         with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             duplicate_request = db.execute(
@@ -384,11 +435,11 @@ class PilotReleaseService:
                 """INSERT INTO pilot_release_decision
                    (decision_id, workspace_key, revision, state, checklist_fingerprint, checklist, scope,
                     evidence_references, risks, rollback_criteria, actor_ref, actor_role, reason, environment,
-                    external_write_stop, recovery_evidence, correlation_id, request_id)
-                   VALUES (?, ?, 1, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)""",
+                    external_write_stop, recovery_evidence, correlation_id, request_id, created_at)
+                   VALUES (?, ?, 1, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)""",
                 (decision_id, self.workspace_key, normalized_checklist["fingerprint"], _canonical(normalized_checklist),
                  _canonical(normalized_scope), _canonical(evidence), _canonical(normalized_risks), _canonical(criteria),
-                 current.identity_ref, current.role, "prepare", normalized_scope["environment"], correlation_id, request_id),
+                 current.identity_ref, current.role, "prepare", normalized_scope["environment"], correlation_id, request_id, created_at),
             )
             for item in exception_values:
                 exception_id = item["exception_id"] or "pex_" + hashlib.sha256(
@@ -397,11 +448,11 @@ class PilotReleaseService:
                 db.execute(
                     """INSERT INTO pilot_release_exception
                        (exception_id, decision_id, workspace_key, blocker_code, owner_ref, owner_role, rationale,
-                        compensating_control, risk_treatment, expires_at, rollback_criteria, correlation_id, request_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        compensating_control, risk_treatment, expires_at, rollback_criteria, correlation_id, request_id, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (exception_id, decision_id, self.workspace_key, item["blocker_code"], item["owner_ref"],
                      item["owner_role"], item["rationale"], item["compensating_control"], item["risk_treatment"],
-                     item["expires_at"], item["rollback_criteria"], item["correlation_id"], request_id),
+                     item["expires_at"], item["rollback_criteria"], item["correlation_id"], request_id, created_at),
                 )
             row = self._decision_row(db, decision_id)
             return self._row_result(db, row)
@@ -428,14 +479,20 @@ class PilotReleaseService:
                 if existing["exception_id"] != exception_id or existing["expires_at"] != item["expires_at"]:
                     raise PilotReleaseError("The exception history is immutable.", "exception_conflict")
                 return self._row_result(db, row, reused=True)
+            collision = db.execute(
+                "SELECT decision_id FROM pilot_release_exception WHERE workspace_key=? AND exception_id=?",
+                (self.workspace_key, exception_id),
+            ).fetchone()
+            if collision:
+                raise PilotReleaseError("The release exception identifier is already in use.", "exception_conflict")
             db.execute(
                 """INSERT INTO pilot_release_exception
                    (exception_id, decision_id, workspace_key, blocker_code, owner_ref, owner_role, rationale,
-                    compensating_control, risk_treatment, expires_at, rollback_criteria, correlation_id, request_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    compensating_control, risk_treatment, expires_at, rollback_criteria, correlation_id, request_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (exception_id, decision_id, self.workspace_key, item["blocker_code"], item["owner_ref"], item["owner_role"],
                  item["rationale"], item["compensating_control"], item["risk_treatment"], item["expires_at"],
-                 item["rollback_criteria"], item["correlation_id"], request_id),
+                 item["rollback_criteria"], item["correlation_id"], request_id, _created_at()),
             )
             return self._row_result(db, self._decision_row(db, decision_id))
 
@@ -474,13 +531,14 @@ class PilotReleaseService:
             if any(item not in present for item in previous):
                 raise PilotReleaseError("Attestations must be recorded in Compliance, Product, Operations order.", "attestation_order")
             attestation_id = "patt_" + fingerprint[:32]
+            created_at = _created_at()
             db.execute(
                 """INSERT INTO pilot_release_attestation
                    (attestation_id, decision_id, workspace_key, role, actor_ref, rationale, fingerprint,
-                    correlation_id, request_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    correlation_id, request_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (attestation_id, decision_id, self.workspace_key, role, current.identity_ref, rationale,
-                 fingerprint, correlation_id, request_id),
+                 fingerprint, correlation_id, request_id, created_at),
             )
             return self._row_result(db, self._decision_row(db, decision_id))
 
@@ -549,12 +607,13 @@ class PilotReleaseService:
                 """INSERT INTO pilot_release_decision
                    (decision_id, workspace_key, revision, state, checklist_fingerprint, checklist, scope,
                     evidence_references, risks, rollback_criteria, actor_ref, actor_role, reason, environment,
-                    external_write_stop, recovery_evidence, correlation_id, request_id)
+                    external_write_stop, recovery_evidence, correlation_id, request_id, created_at)
                    SELECT decision_id, workspace_key, revision + 1, 'approved', checklist_fingerprint, checklist, scope,
                     evidence_references, risks, rollback_criteria, ?, 'operations', 'approve', environment,
-                    0, NULL, ?, ? FROM pilot_release_decision
+                    0, NULL, ?, ?, ? FROM pilot_release_decision
                     WHERE workspace_key=? AND decision_id=? AND revision=?""",
-                (current.identity_ref, correlation_id, request_id, self.workspace_key, decision_id, row["revision"]),
+                (current.identity_ref, correlation_id, request_id, _created_at(),
+                 self.workspace_key, decision_id, row["revision"]),
             )
             return self._row_result(db, self._decision_row(db, decision_id))
 
@@ -605,13 +664,13 @@ class PilotReleaseService:
                 """INSERT INTO pilot_release_decision
                    (decision_id, workspace_key, revision, state, checklist_fingerprint, checklist, scope,
                     evidence_references, risks, rollback_criteria, actor_ref, actor_role, reason, environment,
-                    external_write_stop, recovery_evidence, correlation_id, request_id)
+                    external_write_stop, recovery_evidence, correlation_id, request_id, created_at)
                    SELECT decision_id, workspace_key, revision + 1, ?, checklist_fingerprint, checklist, scope,
-                    evidence_references, risks, rollback_criteria, ?, ?, ?, ?, ?, ?, ?, ?
+                    evidence_references, risks, rollback_criteria, ?, ?, ?, ?, ?, ?, ?, ?, ?
                    FROM pilot_release_decision WHERE workspace_key=? AND decision_id=? AND revision=?""",
                 (target, current.identity_ref, current.role, reason, environment, int(external_write_stop),
                  _canonical(recovery_evidence) if recovery_evidence is not None else None,
-                 correlation_id, request_id, self.workspace_key, decision_id, row["revision"]),
+                 correlation_id, request_id, _created_at(), self.workspace_key, decision_id, row["revision"]),
             )
             return self._row_result(db, self._decision_row(db, decision_id))
 

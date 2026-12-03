@@ -15,6 +15,7 @@ from circular_app.pilot import Pilot
 from circular_app.sources import Store
 from circular_app.security_acceptance import SecurityAcceptanceService
 from circular_app.recovery_performance import RecoveryPerformanceService
+from circular_app.pilot_release import PilotReleaseService
 from circular_app.workflow import Workflow
 from circular_app.database import PostgresStore
 
@@ -197,6 +198,53 @@ class PostgreSQLIntegrationTests(unittest.TestCase):
                               context=jira_context, request_id="pg-jira-save")
             self.assertEqual(saved["validation_state"], "unvalidated")
             self.assertEqual(jira.audit_history(context=jira_context)[0]["action"], "save")
+
+    def test_pilot_release_lifecycle_persists_and_is_immutable(self):
+        with TemporaryDirectory() as temp:
+            postgres = PostgresStore(self.url, artifact_store=LocalArtifactStore(Path(temp) / "objects"))
+            service = PilotReleaseService(postgres)
+            checklist = {
+                "status": "ready", "blockers": [],
+                "manifest": {"manifest_id": "pg-pilot-corpus", "version": 1, "digest": "b" * 64},
+                "scenarios": [{"run_id": "pg-scenario-run", "status": "passed"}],
+                "security": {"status": "ready", "blockers": []},
+                "recovery_performance": {"status": "ready", "blockers": []},
+                "integration": {"status": "ready", "blockers": []},
+                "audit": {"status": "ready", "blockers": []},
+            }
+            scope = {"workspace_key": postgres.workspace_key, "entities": None, "environment": "staging"}
+            context = local_context(postgres, Account("compliance", "compliance", ""))
+            prepared = service.prepare(
+                checklist, scope, ["pg-scenario", "pg-security"], risks=[],
+                rollback_criteria="Stop writes and restore the retained image.",
+                context=context, request_id="pg-release-prepare",
+            )
+            for role in ("compliance", "product", "operations"):
+                service.attest(prepared["decision_id"], role, "Attestation recorded.",
+                               context=local_context(postgres, Account(role, role, "")),
+                               request_id=f"pg-release-attest-{role}")
+            approved = service.approve(
+                prepared["decision_id"], context=local_context(postgres, Account("operations", "operations", "")),
+                request_id="pg-release-approve",
+            )
+            rolled_back = service.rollback(
+                approved["decision_id"], "Operator rollback recorded.",
+                context=local_context(postgres, Account("operations", "operations", "")),
+                expected_revision=2, external_write_stop=True,
+                recovery_evidence={"evidence_id": "pg-release-restore"}, request_id="pg-release-rollback",
+            )
+            self.assertEqual(rolled_back["state"], "rolled_back")
+            self.assertEqual(len(service.get(
+                prepared["decision_id"], local_context(postgres, Account("operations", "operations", "")),
+            )["history"]), 3)
+            db = postgres.connect()
+            try:
+                with self.assertRaises(Exception):
+                    db.execute("UPDATE pilot_release_decision SET state = 'approved'")
+                with self.assertRaises(Exception):
+                    db.execute("DELETE FROM pilot_release_attestation")
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

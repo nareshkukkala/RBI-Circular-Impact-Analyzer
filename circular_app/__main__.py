@@ -698,9 +698,10 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         security_manifest_id=security_manifest_id, security_version=security_version,
                         recovery_performance=recovery_performance, recovery_performance_id=recovery_performance_id,
                     )
-                except (ValueError, ScenarioError, AuthorizationDenied, RecoveryPerformanceError):
+                    decision_id = filters.get("decision_id") or None
+                    decision = pilot_release.get(decision_id, context=context) if decision_id else pilot_release.latest(context=context)
+                except (ValueError, ScenarioError, AuthorizationDenied, RecoveryPerformanceError, PilotReleaseError):
                     return respond("404 Not Found")
-                decision = pilot_release.latest(context=context)
                 checklist["release_decision"] = decision
                 if filters.get("format") == "json" or "application/json" in env.get("HTTP_ACCEPT", ""):
                     return respond("200 OK", json.dumps(checklist, ensure_ascii=False, sort_keys=True).encode(),
@@ -712,7 +713,7 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                         manifest_id=manifest_id, version=version,
                         security_manifest_id=security_manifest_id, security_version=security_version,
                         recovery_performance_id=recovery_performance_id, pilot_release=pilot_release,
-                        decision_id=filters.get("decision_id") or (decision or {}).get("decision_id"),
+                        decision_id=(decision or {}).get("decision_id"),
                     ), role=user_role))
             if method == "POST":
                 if actor not in {"compliance", "product", "operations"}:
@@ -725,6 +726,8 @@ def application(store, password, retrieve=fetch, reviewer_passwords=None, named_
                     if release_action:
                         if release_action == "prepare":
                             release_checklist = json.loads(fields.get("release_checklist", "{}"))
+                            if not isinstance(release_checklist, dict):
+                                raise PilotReleaseError("The checklist snapshot is invalid.", "checklist_invalid")
                             if not release_checklist.get("integration") and fields.get("integration_evidence"):
                                 release_checklist["integration"] = json.loads(fields["integration_evidence"])
                             if not release_checklist.get("audit") and fields.get("audit_evidence"):

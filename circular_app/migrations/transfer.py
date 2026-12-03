@@ -118,6 +118,16 @@ def _valid_timestamp(value):
     return True
 
 
+def _valid_zoned_timestamp(value):
+    if not _valid_timestamp(value):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
 def _finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
 
@@ -865,17 +875,19 @@ def _validate_recovery_performance_tables(tables, workspace_key):
 def _validate_pilot_release_tables(tables, workspace_key):
     """Validate release decisions, attestations, and exception history."""
     from ..pilot_release import (
-        PilotReleaseError, _canonical, _evidence_references, _list_of_safe_items, _scope, validate_checklist,
+        PilotReleaseError, _bounded_json, _canonical,
+        _evidence_references, _list_of_safe_items, _scope, validate_checklist,
     )
 
     decisions = {}
+    request_ids = set()
     for row in tables["pilot_release_decision"]:
         decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["pilot_release_decision"]}
         if (not isinstance(decoded["id"], int) or decoded["id"] <= 0
                 or not isinstance(decoded["decision_id"], str) or not re.fullmatch(r"prel_[a-f0-9]{32}\Z", decoded["decision_id"])
                 or decoded["workspace_key"] != workspace_key
                 or not isinstance(decoded["revision"], int) or isinstance(decoded["revision"], bool) or decoded["revision"] < 1
-                or decoded["state"] not in {"prepared", "approved", "rejected", "rolled_back", "withdrawn"}
+                or not isinstance(decoded["state"], str) or decoded["state"] not in {"prepared", "approved", "rejected", "rolled_back", "withdrawn"}
                 or not isinstance(decoded["checklist_fingerprint"], str) or not re.fullmatch(r"[a-f0-9]{64}\Z", decoded["checklist_fingerprint"])
                 or not isinstance(decoded["checklist"], str) or len(decoded["checklist"]) > 300000
                 or not isinstance(decoded["scope"], str) or len(decoded["scope"]) > 10000
@@ -883,14 +895,14 @@ def _validate_pilot_release_tables(tables, workspace_key):
                 or not isinstance(decoded["risks"], str) or len(decoded["risks"]) > 30000
                 or not isinstance(decoded["rollback_criteria"], str) or len(decoded["rollback_criteria"]) > 10000
                 or not isinstance(decoded["actor_ref"], str) or not decoded["actor_ref"] or len(decoded["actor_ref"]) > 256
-                or decoded["actor_role"] not in {"compliance", "product", "operations"}
+                or not isinstance(decoded["actor_role"], str) or decoded["actor_role"] not in {"compliance", "product", "operations"}
                 or not isinstance(decoded["reason"], str) or not decoded["reason"] or len(decoded["reason"]) > 2048
                 or not isinstance(decoded["environment"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["environment"])
                 or decoded["external_write_stop"] not in (0, 1)
                 or (decoded["recovery_evidence"] is not None and (not isinstance(decoded["recovery_evidence"], str) or len(decoded["recovery_evidence"]) > 20000))
                 or not isinstance(decoded["correlation_id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["correlation_id"])
                 or not isinstance(decoded["request_id"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["request_id"])
-                or not _valid_timestamp(decoded["created_at"])):
+                or not _valid_zoned_timestamp(decoded["created_at"])):
             raise MigrationError("transfer pilot release decision is invalid")
         try:
             checklist = json.loads(decoded["checklist"])
@@ -908,18 +920,68 @@ def _validate_pilot_release_tables(tables, workspace_key):
             "checklist": normalized, "scope": scope, "evidence_references": evidence,
             "risks": risks, "rollback_criteria": rollback,
         }).encode()).hexdigest()
-        expected_decision_id = "prel_" + hashlib.sha256(_canonical({
-            "basis": basis_fingerprint, "request_id": decoded["request_id"],
-        }).encode()).hexdigest()[:32]
-        if (normalized["fingerprint"] != decoded["checklist_fingerprint"]
-                or decoded["decision_id"] != expected_decision_id
-                or not isinstance(scope, dict)
-                or not isinstance(evidence, list) or not isinstance(risks, list) or not isinstance(rollback, list)):
-            raise MigrationError("transfer pilot release decision integrity is invalid")
+        if normalized["fingerprint"] != decoded["checklist_fingerprint"]:
+            raise MigrationError("transfer pilot release decision checklist integrity is invalid")
         key = (decoded["decision_id"], decoded["revision"])
         if key in decisions:
             raise MigrationError("transfer pilot release decision is duplicated")
+        if decoded["request_id"] in request_ids:
+            raise MigrationError("transfer pilot release decision request is duplicated")
+        request_ids.add(decoded["request_id"])
         decisions[key] = decoded
+
+    by_decision = {}
+    for row in decisions.values():
+        by_decision.setdefault(row["decision_id"], []).append(row)
+    for decision_id, history in by_decision.items():
+        history.sort(key=lambda item: item["revision"])
+        if [item["revision"] for item in history] != list(range(1, len(history) + 1)):
+            raise MigrationError("transfer pilot release decision revisions are not contiguous")
+        root = history[0]
+        if root["state"] != "prepared" or root["reason"] != "prepare":
+            raise MigrationError("transfer pilot release decision root is invalid")
+        expected_decision_id = "prel_" + hashlib.sha256(_canonical({
+            "basis": hashlib.sha256(_canonical({
+                "checklist": json.loads(root["checklist"]),
+                "scope": json.loads(root["scope"]),
+                "evidence_references": json.loads(root["evidence_references"]),
+                "risks": json.loads(root["risks"]),
+                "rollback_criteria": json.loads(root["rollback_criteria"]),
+            }).encode()).hexdigest(),
+            "request_id": root["request_id"],
+        }).encode()).hexdigest()[:32]
+        if decision_id != expected_decision_id:
+            raise MigrationError("transfer pilot release decision identifier is invalid")
+        immutable_fields = ("checklist_fingerprint", "checklist", "scope", "evidence_references",
+                            "risks", "rollback_criteria", "environment")
+        previous = None
+        for item in history:
+            if any(item[field] != root[field] for field in immutable_fields):
+                raise MigrationError("transfer pilot release decision history changed its evidence")
+            if previous is not None:
+                allowed = {
+                    "prepared": {"approved", "rejected"},
+                    "approved": {"rolled_back", "withdrawn"},
+                    "rejected": set(), "rolled_back": set(), "withdrawn": set(),
+                }
+                if item["state"] not in allowed[previous["state"]]:
+                    raise MigrationError("transfer pilot release decision transition is invalid")
+            if item["state"] == "approved" and (item["actor_role"] != "operations"
+                                                  or item["reason"] != "approve"
+                                                  or item["external_write_stop"] != 0
+                                                  or item["recovery_evidence"] is not None):
+                raise MigrationError("transfer pilot release approval is invalid")
+            if item["state"] in {"rolled_back", "withdrawn"}:
+                if item["actor_role"] != "operations" or item["external_write_stop"] != 1:
+                    raise MigrationError("transfer pilot release rollback binding is invalid")
+                try:
+                    recovery = json.loads(item["recovery_evidence"])
+                    _bounded_json(recovery, "recovery evidence", 20000)
+                except (TypeError, ValueError, UnicodeError, PilotReleaseError) as exc:
+                    raise MigrationError("transfer pilot release recovery evidence is invalid") from exc
+            elif item["external_write_stop"] != 0 or item["recovery_evidence"] is not None:
+                raise MigrationError("transfer pilot release external-write state is invalid")
+            previous = item
 
     latest_by_decision = {}
     for key, row in decisions.items():
@@ -927,47 +989,82 @@ def _validate_pilot_release_tables(tables, workspace_key):
         latest_by_decision[decision_id] = max(latest_by_decision.get(decision_id, 0), revision)
 
     attestation_keys = set()
+    attestation_ids = set()
+    attestation_roles_by_decision = {}
     for row in tables["pilot_release_attestation"]:
         decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["pilot_release_attestation"]}
         if (not isinstance(decoded["id"], int) or decoded["id"] <= 0
                 or not isinstance(decoded["attestation_id"], str) or not re.fullmatch(r"patt_[a-f0-9]{32}\Z", decoded["attestation_id"])
                 or decoded["workspace_key"] != workspace_key
-                or decoded["decision_id"] not in latest_by_decision
-                or decoded["role"] not in {"compliance", "product", "operations"}
+                or not isinstance(decoded["decision_id"], str) or decoded["decision_id"] not in latest_by_decision
+                or not isinstance(decoded["role"], str) or decoded["role"] not in {"compliance", "product", "operations"}
                 or not isinstance(decoded["actor_ref"], str) or not decoded["actor_ref"] or len(decoded["actor_ref"]) > 256
                 or not isinstance(decoded["rationale"], str) or not decoded["rationale"] or len(decoded["rationale"]) > 2048
                 or not re.fullmatch(r"[a-f0-9]{64}\Z", decoded["fingerprint"])
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["correlation_id"])
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["request_id"])
-                or not _valid_timestamp(decoded["created_at"])):
+                or not _valid_zoned_timestamp(decoded["created_at"])):
             raise MigrationError("transfer pilot release attestation is invalid")
         key = (decoded["decision_id"], decoded["role"])
-        if key in attestation_keys:
+        if key in attestation_keys or decoded["attestation_id"] in attestation_ids:
             raise MigrationError("transfer pilot release attestation is duplicated")
         attestation_keys.add(key)
+        attestation_ids.add(decoded["attestation_id"])
+        root = by_decision[decoded["decision_id"]][0]
+        expected_fingerprint = hashlib.sha256(_canonical({
+            "decision_id": decoded["decision_id"], "role": decoded["role"],
+            "actor_ref": decoded["actor_ref"], "rationale": decoded["rationale"],
+            "checklist_fingerprint": root["checklist_fingerprint"],
+        }).encode()).hexdigest()
+        if decoded["fingerprint"] != expected_fingerprint or decoded["attestation_id"] != "patt_" + expected_fingerprint[:32]:
+            raise MigrationError("transfer pilot release attestation integrity is invalid")
+        roles = attestation_roles_by_decision.setdefault(decoded["decision_id"], [])
+        if decoded["role"] != ("compliance", "product", "operations")[len(roles)]:
+            raise MigrationError("transfer pilot release attestation order is invalid")
+        roles.append(decoded["role"])
+
+    for decision_id, history in by_decision.items():
+        if history[-1]["state"] == "approved" and set(attestation_roles_by_decision.get(decision_id, ())) != {"compliance", "product", "operations"}:
+            raise MigrationError("transfer pilot release approval attestations are incomplete")
 
     exception_keys = set()
+    exception_ids = set()
     for row in tables["pilot_release_exception"]:
         decoded = {column: _decode(row[column]) for column in TRANSFER_COLUMNS["pilot_release_exception"]}
         if (not isinstance(decoded["id"], int) or decoded["id"] <= 0
                 or not isinstance(decoded["exception_id"], str) or not re.fullmatch(r"pex_[a-f0-9]{32}\Z", decoded["exception_id"])
                 or decoded["workspace_key"] != workspace_key
-                or decoded["decision_id"] not in latest_by_decision
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["blocker_code"])
+                or not isinstance(decoded["decision_id"], str) or decoded["decision_id"] not in latest_by_decision
+                or not isinstance(decoded["blocker_code"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["blocker_code"])
                 or not isinstance(decoded["owner_ref"], str) or not decoded["owner_ref"] or len(decoded["owner_ref"]) > 256
-                or decoded["owner_role"] not in {"compliance", "product", "operations"}
+                or not isinstance(decoded["owner_role"], str) or decoded["owner_role"] not in {"compliance", "product", "operations"}
                 or not all(isinstance(decoded[key], str) and decoded[key] for key in
                            ("rationale", "compensating_control", "risk_treatment", "rollback_criteria"))
                 or any(len(decoded[key]) > 2048 for key in ("rationale", "compensating_control", "risk_treatment", "rollback_criteria"))
-                or not _valid_timestamp(decoded["expires_at"])
+                or not _valid_zoned_timestamp(decoded["expires_at"])
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["correlation_id"])
                 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z", decoded["request_id"])
-                or not _valid_timestamp(decoded["created_at"])):
+                or not _valid_zoned_timestamp(decoded["created_at"])):
             raise MigrationError("transfer pilot release exception is invalid")
         key = (decoded["decision_id"], decoded["blocker_code"])
-        if key in exception_keys:
+        if key in exception_keys or decoded["exception_id"] in exception_ids:
             raise MigrationError("transfer pilot release exception is duplicated")
         exception_keys.add(key)
+        exception_ids.add(decoded["exception_id"])
+        expected_exception_id = "pex_" + hashlib.sha256(_canonical({
+            field: decoded[field] for field in (
+                "blocker_code", "owner_ref", "owner_role", "rationale", "compensating_control",
+                "risk_treatment", "expires_at", "rollback_criteria", "correlation_id",
+            )
+        }).encode()).hexdigest()[:32]
+        if decoded["exception_id"] != expected_exception_id:
+            raise MigrationError("transfer pilot release exception integrity is invalid")
+        if not any(item["actor_ref"] == decoded["owner_ref"] and item["actor_role"] == decoded["owner_role"]
+                   for item in by_decision[decoded["decision_id"]]) and not any(
+                       item["actor_ref"] == decoded["owner_ref"] and item["role"] == decoded["owner_role"]
+                       for item in (attestation for attestation in tables["pilot_release_attestation"]
+                                    if _decode(attestation["decision_id"]) == decoded["decision_id"])):
+            raise MigrationError("transfer pilot release exception owner is unbound")
 
 
 def _encode(value):

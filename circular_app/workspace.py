@@ -618,7 +618,16 @@ def release_checklist_page(scenarios, role, csrf, error="", context=None, securi
                 '<button name="release_action" value="approve">Approve (Operations)</button>'
                 '<button name="release_action" value="reject">Reject</button>'
                 '<button name="release_action" value="withdraw">Withdraw</button>'
-                '<button name="release_action" value="rollback">Rollback</button></form>'
+                '<button name="release_action" value="rollback">Rollback</button>'
+                '<label for="external-write-stop">External-write stop recorded</label>'
+                '<input id="external-write-stop" type="checkbox" name="external_write_stop" value="true">'
+                '<label for="recovery-evidence">Recovery/rollback evidence JSON</label>'
+                '<textarea id="recovery-evidence" name="recovery_evidence" rows="3" maxlength="20000"></textarea></form>'
+                '<form method="post" action="/pilot/release-checklist">'
+                f'<input type="hidden" name="token" value="{escape(csrf)}"><input type="hidden" name="decision_id" value="{decision_id_value}">'
+                '<label for="exception-json">Release exception JSON</label>'
+                '<textarea id="exception-json" name="exception" rows="7" maxlength="10000" required></textarea>'
+                '<button name="release_action" value="exception">Record exception</button></form>'
             )
     return (
         f'<p><a href="/pilot">Pilot scorecard</a> · <a href="/assessments">Assessments</a> · '

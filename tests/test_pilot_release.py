@@ -2,6 +2,7 @@
 
 import copy
 from base64 import b64encode
+from datetime import datetime, timezone
 from io import BytesIO
 import json
 from pathlib import Path
@@ -13,13 +14,15 @@ from urllib.parse import urlencode
 from wsgiref.util import setup_testing_defaults
 
 from circular_app.access import Account
-from circular_app.authorization import AuthorizationDenied, local_context
+from circular_app.authorization import AuthorizationDenied, local_context, resolve_context
 from circular_app.__main__ import application
 from circular_app.backup import create_backup, restore_backup
 from circular_app.migrations import MigrationError
 from circular_app.migrations.transfer import export_sqlite, import_snapshot
-from circular_app.pilot_release import PilotReleaseError, PilotReleaseService
+from circular_app.memberships import MembershipStore
+from circular_app.pilot_release import PilotReleaseError, PilotReleaseService, validate_checklist
 from circular_app.sources import Store
+from tests.test_identity import IdentityTests, ISSUER, claims, token
 
 
 class PilotReleaseTests(unittest.TestCase):
@@ -37,6 +40,9 @@ class PilotReleaseTests(unittest.TestCase):
         value = {
             "status": "ready",
             "blockers": [],
+            "manifest": {"manifest_id": "pilot-corpus", "version": 1, "digest": "a" * 64},
+            "scenario_count": 1, "passed": 1, "blocked": 0, "incomplete": 0, "failed": 0,
+            "scenarios": [{"run_id": "scenario-run-1", "status": "passed"}],
             "security": {"status": "ready", "blockers": []},
             "recovery_performance": {"status": "ready", "blockers": []},
             "integration": {"status": "ready", "blockers": []},
@@ -108,6 +114,27 @@ class PilotReleaseTests(unittest.TestCase):
         self.assertEqual(approved["state"], "approved")
         self.assertEqual(approved["exceptions"][0]["blocker_code"], "security_failed")
 
+    def test_expired_exception_remains_a_blocker(self):
+        blocked = self.checklist(
+            status="blocked", blockers=["security_failed"],
+            security={"status": "blocked", "blockers": [{"code": "security_failed"}]},
+        )
+        prepared = self.prepare(blocked, "prepare-expired", exceptions=[{
+            "blocker_code": "security_failed", "owner_ref": "local:compliance", "owner_role": "compliance",
+            "rationale": "The gap is bounded for this pilot.",
+            "compensating_control": "Operations reviews every pilot handoff.",
+            "risk_treatment": "Limit scope and monitor the evidence boundary.",
+            "expires_at": "2099-01-01T00:00:00Z",
+            "rollback_criteria": "Stop the pilot if the control fails again.",
+            "correlation_id": "expired-exception",
+        }])
+        self.service.clock = lambda: datetime(2100, 1, 1, tzinfo=timezone.utc)
+        for role in ("compliance", "product", "operations"):
+            self.service.attest(prepared["decision_id"], role, "Attestation recorded.",
+                                context=self.context(role), request_id=f"expired-attest-{role}")
+        with self.assertRaisesRegex(PilotReleaseError, "blocked"):
+            self.service.approve(prepared["decision_id"], context=self.context("operations"))
+
     def test_operational_changes_record_stop_evidence_and_reject_stale_revision(self):
         prepared = self.prepare()
         rejected = self.service.reject(
@@ -138,12 +165,34 @@ class PilotReleaseTests(unittest.TestCase):
         self.assertEqual(rolled_back["state"], "rolled_back")
 
     def test_cross_scope_tamper_and_backup_transfer_are_rejected_or_preserved(self):
-        prepared = self.prepare()
+        prepared = self.prepare(self.checklist(
+            status="blocked", blockers=["security_failed"],
+            security={"status": "blocked", "blockers": [{"code": "security_failed"}]},
+        ), "prepare-history")
+        prepared = self.service.record_exception(prepared["decision_id"], {
+            "blocker_code": "security_failed", "owner_ref": "local:compliance", "owner_role": "compliance",
+            "rationale": "The gap is bounded for this pilot.",
+            "compensating_control": "Operations reviews every pilot handoff.",
+            "risk_treatment": "Limit scope and monitor the evidence boundary.",
+            "expires_at": "2099-01-01T00:00:00Z", "rollback_criteria": "Stop the pilot if the control fails again.",
+            "correlation_id": "history-exception",
+        }, context=self.context("compliance"), request_id="history-exception-request")
+        for role in ("compliance", "product", "operations"):
+            prepared = self.service.attest(prepared["decision_id"], role, "Attestation recorded.",
+                                           context=self.context(role), request_id=f"history-attest-{role}")
+        prepared = self.service.approve(prepared["decision_id"], context=self.context("operations"), request_id="history-approve")
+        prepared = self.service.rollback(
+            prepared["decision_id"], "Operator rollback recorded.", context=self.context("operations"),
+            expected_revision=2, external_write_stop=True, recovery_evidence={"evidence_id": "history-restore"},
+            request_id="history-rollback",
+        )
         self.store.path.chmod(0o600)
         snapshot = self.root / "transfer.json"
         export_sqlite(self.store.path, snapshot)
         payload = json.loads(snapshot.read_text(encoding="utf-8"))
-        self.assertEqual(len(payload["tables"]["pilot_release_decision"]), 1)
+        self.assertEqual(len(payload["tables"]["pilot_release_decision"]), 3)
+        self.assertEqual(len(payload["tables"]["pilot_release_attestation"]), 3)
+        self.assertEqual(len(payload["tables"]["pilot_release_exception"]), 1)
         tampered = copy.deepcopy(payload)
         tampered["tables"]["pilot_release_decision"][0]["scope"] = json.dumps({
             "workspace_key": "other-workspace", "entities": None, "environment": "staging",
@@ -162,8 +211,14 @@ class PilotReleaseTests(unittest.TestCase):
             PilotReleaseService(target_view).get(
                 prepared["decision_id"], local_context(target_view, Account("operations", "operations", "")),
             )["state"],
-            "prepared",
+            "rolled_back",
         )
+        transferred = PilotReleaseService(target_view).get(
+            prepared["decision_id"], local_context(target_view, Account("operations", "operations", "")),
+        )
+        self.assertEqual(len(transferred["attestations"]), 3)
+        self.assertEqual(len(transferred["exceptions"]), 1)
+        self.assertEqual(len(transferred["history"]), 3)
         with self.assertRaises(AuthorizationDenied):
             PilotReleaseService(self.store.scoped("other-workspace")).get(
                 prepared["decision_id"], self.context("operations"),
@@ -177,7 +232,7 @@ class PilotReleaseTests(unittest.TestCase):
             PilotReleaseService(restored).get(
                 prepared["decision_id"], local_context(restored, Account("operations", "operations", "")),
             )["state"],
-            "prepared",
+            "rolled_back",
         )
 
     def test_history_is_append_only_and_sensitive_fields_are_rejected(self):
@@ -189,6 +244,46 @@ class PilotReleaseTests(unittest.TestCase):
                 db.execute("DELETE FROM pilot_release_decision")
         with self.assertRaisesRegex(PilotReleaseError, "protected"):
             self.prepare(self.checklist(note={"request_body": "secret"}), "leak-prepare")
+
+    def test_sensitive_value_markers_are_rejected_under_harmless_keys(self):
+        with self.assertRaisesRegex(PilotReleaseError, "protected"):
+            self.prepare(self.checklist(notes="operator password=do-not-store"), "value-marker-password")
+        with self.assertRaisesRegex(PilotReleaseError, "protected"):
+            self.prepare(self.checklist(notes="provider payload token=do-not-store"), "value-marker-provider")
+
+    def test_checklist_requires_scenario_evidence_and_usable_references(self):
+        with self.assertRaisesRegex(PilotReleaseError, "Scenario"):
+            validate_checklist(self.checklist(manifest=None, scenarios=[]), self.store.workspace_key)
+        with self.assertRaisesRegex(PilotReleaseError, "blockers"):
+            validate_checklist(self.checklist(status="blocked", blockers=[]), self.store.workspace_key)
+        with self.assertRaisesRegex(PilotReleaseError, "Evidence"):
+            self.service.prepare(
+                self.checklist(),
+                {"workspace_key": self.store.workspace_key, "entities": None, "environment": "staging"},
+                [{}], risks=[], rollback_criteria="Stop writes.", context=self.context("compliance"),
+                request_id="empty-evidence",
+            )
+
+    def test_transfer_rejects_malformed_release_enum_and_timezone(self):
+        self.prepare(request_id="malformed-transfer")
+        self.store.path.chmod(0o600)
+        snapshot = self.root / "malformed-transfer.json"
+        export_sqlite(self.store.path, snapshot)
+        payload = json.loads(snapshot.read_text(encoding="utf-8"))
+        malformed_enum = copy.deepcopy(payload)
+        malformed_enum["tables"]["pilot_release_decision"][0]["state"] = []
+        enum_snapshot = self.root / "malformed-enum.json"
+        enum_snapshot.write_text(json.dumps(malformed_enum), encoding="utf-8")
+        enum_snapshot.chmod(0o600)
+        with self.assertRaises(MigrationError):
+            import_snapshot(enum_snapshot, Store(self.root / "malformed-enum.sqlite3").connect, "sqlite")
+        malformed_timestamp = copy.deepcopy(payload)
+        malformed_timestamp["tables"]["pilot_release_decision"][0]["created_at"] = "2026-12-03T00:00:00"
+        timestamp_snapshot = self.root / "malformed-timestamp.json"
+        timestamp_snapshot.write_text(json.dumps(malformed_timestamp), encoding="utf-8")
+        timestamp_snapshot.chmod(0o600)
+        with self.assertRaises(MigrationError):
+            import_snapshot(timestamp_snapshot, Store(self.root / "malformed-timestamp.sqlite3").connect, "sqlite")
 
     def test_protected_route_records_sequential_attestations_and_approval(self):
         accounts = [
@@ -240,6 +335,29 @@ class PilotReleaseTests(unittest.TestCase):
         })
         self.assertEqual(response["status"], 303)
         self.assertEqual(self.service.latest(context=self.context("operations"))["state"], "approved")
+
+    def test_hosted_operations_membership_is_authorized_for_release_checklist(self):
+        identity = IdentityTests()
+        identity.setUp()
+        self.addCleanup(identity.tearDown)
+        bearer = token(claims(sub="operations-user", username="operations-user", exp=1600))
+        verified = identity.verifier(now=1000).verify("Bearer " + bearer)
+        identity_ref = verified.identity_reference
+        MembershipStore(self.store).add(
+            identity_ref, ISSUER, "operations", None, "oidc:admin", "Pilot operations", "operations-add",
+        )
+        membership = MembershipStore(self.store).resolve(identity_ref, ISSUER)
+        self.assertEqual(membership.role, "operations")
+        self.assertIsNone(membership.entities)
+        hosted_context = resolve_context(self.store, identity_ref, ISSUER)
+        self.assertEqual(hosted_context.role, "operations")
+        prepared = self.prepare(request_id="hosted-prepare")
+        for role in ("compliance", "product", "operations"):
+            self.service.attest(prepared["decision_id"], role, "Attestation recorded.",
+                                context=self.context(role), request_id=f"hosted-attest-{role}")
+        approved = self.service.approve(prepared["decision_id"], context=hosted_context,
+                                        request_id="hosted-approve")
+        self.assertEqual(approved["state"], "approved")
 
 
 if __name__ == "__main__":
