@@ -29,6 +29,7 @@ context: []
 - Corrected scalar database reads to use positional indexing in the PostgreSQL-compatible paths for store initialization, source version allocation, workflow counters, and catalog revision allocation.
 - Added a focused `PostgresRow` regression test that documents the intentional distinction between named mapping access and positional value access.
 - Expanded the PostgreSQL integration contract to cover source version increments, catalog revision increments, and workflow scorecard reads.
+- Corrected PostgreSQL `INSERT OR IGNORE ... RETURNING` translation so conflict handling appears before the returning clause, with a focused SQL translation regression test.
 
 ## Review Triage Log
 

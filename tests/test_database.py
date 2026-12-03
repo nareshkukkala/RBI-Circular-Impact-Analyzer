@@ -33,6 +33,17 @@ class PostgresRowTests(unittest.TestCase):
         self.assertEqual(row[0], 7)
         self.assertEqual(row[1], "example")
 
+    def test_ignore_translation_keeps_returning_clause_last(self):
+        raw = _RawConnection()
+        PostgresConnection(raw).execute(
+            "INSERT OR IGNORE INTO example (id) VALUES (?) RETURNING id", (7,),
+        )
+
+        self.assertEqual(
+            raw.raw_cursor.statement,
+            "INSERT INTO example (id) VALUES (%s) ON CONFLICT DO NOTHING RETURNING id",
+        )
+
     def test_row_supports_named_and_positional_access_without_scalar_unpacking(self):
         row = PostgresRow(("value", "label"), (7, "example"))
 

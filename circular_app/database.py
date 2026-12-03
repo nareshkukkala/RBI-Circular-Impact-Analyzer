@@ -81,7 +81,16 @@ class PostgresConnection:
         ignore = bool(re.search(r"INSERT\s+OR\s+IGNORE\s+INTO", statement, re.IGNORECASE))
         translated = _translate_sql(statement)
         if ignore:
-            translated = translated.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+            translated = translated.rstrip().rstrip(";")
+            returning = re.search(r"\s+RETURNING\s+.+\Z", translated, re.IGNORECASE | re.DOTALL)
+            if returning:
+                translated = (
+                    translated[:returning.start()].rstrip()
+                    + " ON CONFLICT DO NOTHING"
+                    + translated[returning.start():]
+                )
+            else:
+                translated += " ON CONFLICT DO NOTHING"
         cursor = self.connection.cursor()
         cursor.execute(translated, tuple(params))
         if statement.strip().upper() == "BEGIN IMMEDIATE":
